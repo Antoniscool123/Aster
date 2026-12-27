@@ -44,6 +44,12 @@ export type InstallRequest = { kind: TorboxKind; id: number; fileId?: number | n
 /** What TorBox answered when a link was added; `cached` is null when it could not be known. */
 export type TorboxAdded = { id: number; hash: string; cached: boolean | null };
 
+/** A file a page offers, as the picker shows it. */
+export type PageLink = { url: string; name: string };
+
+/** A file on the web, installed without TorBox: where it is, what to call it, where it goes. */
+export type LinkRequest = { url: string; name?: string; folder: string };
+
 export const QUEUE_REFRESH_MS = 5000;
 /** The queue is read this often while installs finish on their own, page open or not. */
 export const WATCH_REFRESH_MS = 20_000;

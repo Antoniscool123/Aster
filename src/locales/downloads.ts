@@ -60,6 +60,9 @@ const entries = [
   ["Downloads are installed only when you ask", "I download vengono installati solo quando lo chiedi", "Les téléchargements ne s'installent que sur demande", "Downloads werden nur auf Wunsch installiert", "Las descargas se instalan solo cuando lo pides", "Загрузки устанавливаются только по запросу"],
   ["{name} finished downloading — installing it", "{name} ha finito di scaricare — lo installo", "{name} est téléchargé — installation", "{name} ist fertig geladen — wird installiert", "{name} ha terminado de descargarse — instalando", "{name} загружено — устанавливаю"],
   ["Choose where the games go first", "Scegli prima dove vanno i giochi", "Choisissez d'abord où vont les jeux", "Wähle zuerst, wohin die Spiele kommen", "Elige primero dónde van los juegos", "Сначала выберите, куда ставить игры"],
+  ["Install from a link", "Installa da un link", "Installer depuis un lien", "Aus einem Link installieren", "Instalar desde un enlace", "Установить по ссылке"],
+  ["Paste the link to a game, or to the page it is on", "Incolla il link a un gioco, o alla pagina che lo ospita", "Collez le lien d'un jeu, ou de la page qui l'héberge", "Füge den Link zu einem Spiel ein, oder zu der Seite, die es anbietet", "Pega el enlace a un juego, o a la página que lo aloja", "Вставьте ссылку на игру или на страницу с ней"],
+  ["No file link on that page", "Nessun link a un file in quella pagina", "Aucun lien de fichier sur cette page", "Kein Dateilink auf dieser Seite", "No hay enlaces a archivos en esa página", "На этой странице нет ссылок на файлы"],
 ];
 
 export const downloadsStrings: Record<string, Catalog> = Object.fromEntries(

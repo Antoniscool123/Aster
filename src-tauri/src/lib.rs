@@ -4430,6 +4430,8 @@ pub fn run() {
             torbox::torbox_install_archive,
             torbox::torbox_jobs,
             torbox::torbox_cancel,
+            torbox::download_links,
+            torbox::download_install,
         ]))
         .on_window_event(|window, event| {
             #[cfg(windows)]

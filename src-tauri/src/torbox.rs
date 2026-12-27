@@ -586,6 +586,8 @@ pub struct ArchiveRequest {
 enum Source {
     Torbox { kind: Kind, id: u64, file_id: Option<u64> },
     Archive(PathBuf),
+    /// A file on the web, where the page that offers it is the player's to choose.
+    Url(String),
 }
 
 fn jobs_of(torbox: &Torbox) -> std::sync::MutexGuard<'_, Vec<Job>> {
@@ -672,7 +674,7 @@ fn start(app: AppHandle, name: String, folder: PathBuf, source: Source) -> Resul
     let cancel = Arc::new(AtomicBool::new(false));
     let phase = match source {
         Source::Archive(_) => PHASE_EXTRACT,
-        Source::Torbox { .. } => PHASE_DOWNLOAD,
+        Source::Torbox { .. } | Source::Url(_) => PHASE_DOWNLOAD,
     };
     let job = Job {
         id,
@@ -723,6 +725,125 @@ pub async fn torbox_install_archive(app: AppHandle, request: ArchiveRequest) -> 
     let suggested = archive.file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_default();
     let name = folder_name(request.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&suggested))?;
     start(app, name, folder, Source::Archive(archive))
+}
+
+/// A file a page offers, for the picker: what it is called and where it lives.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageLink {
+    pub url: String,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkRequest {
+    pub url: String,
+    pub name: Option<String>,
+    pub folder: String,
+}
+
+/// A link Aster will fetch: http or https, and nothing that pretends to be something else.
+fn web_link(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "That is not a link".to_owned())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Only http and https links can be downloaded".into());
+    }
+    if url.host_str().is_none() || !url.username().is_empty() || url.password().is_some() {
+        return Err("That is not a link Aster will open".into());
+    }
+    Ok(url)
+}
+
+/// A name read back out of a link: the percent escapes TorBox and file hosts write, undone.
+fn link_text(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Some(byte) = std::str::from_utf8(&bytes[index + 1..index + 3]).ok().and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A link Aster can install: an archive to unpack, or a program it adds as it is.
+fn installable_link(url: &reqwest::Url) -> bool {
+    if archive_kind(Path::new(url.path())).is_some() {
+        return true;
+    }
+    Path::new(url.path())
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+}
+
+/// The links worth offering on a page: the files Aster can unpack or place, resolved against it.
+fn links_in(page: &str, base: &reqwest::Url) -> Vec<PageLink> {
+    const LIMIT: usize = 40;
+    let lower = page.to_ascii_lowercase();
+    let mut found: Vec<PageLink> = Vec::new();
+    let mut from = 0;
+    while let Some(at) = lower[from..].find("href=").map(|at| from + at) {
+        let tail = &page[at + 5..];
+        // Quoted either way; 39 is the single quote, kept out of a char literal that reads badly here.
+        let Some(&quote) = tail.as_bytes().first().filter(|byte| **byte == b'"' || **byte == 39) else {
+            from = at + 5;
+            continue;
+        };
+        let Some(end) = tail.as_bytes()[1..].iter().position(|byte| *byte == quote) else { break };
+        let raw = tail[1..1 + end].replace("&amp;", "&");
+        from = at + 5 + 1 + end;
+        let Ok(url) = base.join(raw.trim()) else { continue };
+        if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() {
+            continue;
+        }
+        if !installable_link(&url) || found.iter().any(|link| link.url == url.as_str()) {
+            continue;
+        }
+        found.push(PageLink { name: link_text(&file_name(url.as_str(), "Download")), url: url.to_string() });
+        if found.len() >= LIMIT {
+            break;
+        }
+    }
+    found
+}
+
+/// The files a page offers, so one of them can be installed without a browser. A link that is
+/// already a file answers with itself, page or no page.
+#[tauri::command]
+pub async fn download_links(url: String) -> Result<Vec<PageLink>, String> {
+    let base = web_link(&url)?;
+    if installable_link(&base) {
+        return Ok(vec![PageLink { name: link_text(&file_name(base.as_str(), "Download")), url: base.to_string() }]);
+    }
+    let response = http()?.get(base.clone()).send().await.map_err(|_| UNREACHABLE.to_owned())?;
+    if !response.status().is_success() {
+        return Err(format!("That page answered {}", response.status().as_u16()));
+    }
+    let payload = response.bytes().await.map_err(|_| UNREACHABLE.to_owned())?;
+    // A page is read as HTML; anything past this is a download dressed as one.
+    let page = String::from_utf8_lossy(&payload[..payload.len().min(4 * 1024 * 1024)]);
+    Ok(links_in(&page, &base))
+}
+
+/// Installs a file from a link: the same download, unpacking and library entry as one from TorBox,
+/// for the pages that host their own files.
+#[tauri::command]
+pub async fn download_install(app: AppHandle, request: LinkRequest) -> Result<Job, String> {
+    let url = web_link(&request.url)?;
+    let folder = destination(&request.folder)?;
+    let suggested = link_text(&file_name(url.as_str(), "Download"));
+    let stem = suggested.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(&suggested);
+    let wanted = request.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(stem);
+    let name = folder_name(wanted)?;
+    start(app, name, folder, Source::Url(url.to_string()))
 }
 
 /// A folder that exists and can be written to: created if it isn't there yet.
@@ -779,6 +900,14 @@ async fn run(app: AppHandle, id: u64, name: String, folder: PathBuf, source: Sou
             let http = http()?;
             change(&app, id, Some(PHASE_DOWNLOAD), Some(0), Some(0));
             let url = download_link(&http, &key, kind, item, file_id).await?;
+            let target = staging.join(format!("{id:04}-{}", file_name(&url, &name)));
+            let received = fetch(&app, id, &http, &url, &target, &cancel).await?;
+            change(&app, id, Some(PHASE_DOWNLOAD), Some(received), Some(received));
+            (target, true)
+        }
+        Source::Url(url) => {
+            change(&app, id, Some(PHASE_DOWNLOAD), Some(0), Some(0));
+            let http = http()?;
             let target = staging.join(format!("{id:04}-{}", file_name(&url, &name)));
             let received = fetch(&app, id, &http, &url, &target, &cancel).await?;
             change(&app, id, Some(PHASE_DOWNLOAD), Some(received), Some(received));
@@ -1396,5 +1525,42 @@ mod tests {
         assert_eq!(added_of(&usenet, "kept".into()).id, 77);
         // TorBox said nothing useful: the magnet's own hash is kept, and no id means no tracking.
         assert_eq!(added_of(&Value::Null, "kept".into()), Added { id: 0, hash: "kept".into(), cached: None });
+    }
+
+    #[test]
+    fn a_page_offers_the_files_aster_can_unpack() {
+        let base = reqwest::Url::parse("https://files.example/games/entry.html").unwrap();
+        let page = r#"<a href="Nightshift.zip">z</a>
+            <a href='/files/Other%20Game.7z'>o</a>
+            <a href="https://cdn.example/third.rar?token=1&amp;x=2">t</a>
+            <a href="readme.html">no</a>
+            <a href="/files/Launcher.exe">e</a>
+            <a href="Nightshift.zip">again</a>
+            <a href="magnet:?xt=urn:btih:abc">no</a>"#;
+        let found = links_in(page, &base);
+        assert_eq!(
+            found.iter().map(|link| link.url.as_str()).collect::<Vec<_>>(),
+            vec![
+                "https://files.example/games/Nightshift.zip",
+                "https://files.example/files/Other%20Game.7z",
+                "https://cdn.example/third.rar?token=1&x=2",
+                "https://files.example/files/Launcher.exe",
+            ]
+        );
+        // The row says a name a person reads, not the escapes the link uses.
+        assert_eq!(found[1].name, "Other Game.7z");
+        assert!(links_in("", &base).is_empty());
+        assert!(links_in("<a href=Nightshift.zip>z</a>", &base).is_empty());
+    }
+
+    #[test]
+    fn only_http_and_https_links_are_fetched() {
+        assert!(web_link("https://bzzhr.to/abc/Game.zip").is_ok());
+        assert!(web_link(" file:///C:/Windows/System32/cmd.exe ").is_err());
+        assert!(web_link("javascript:void(0)").is_err());
+        assert!(web_link("https://user:secret@example.test/x.zip").is_err());
+        assert!(web_link("not a link").is_err());
+        assert_eq!(link_text("/files/Other%20Game.zip"), "/files/Other Game.zip");
+        assert_eq!(link_text("100%.zip"), "100%.zip");
     }
 }

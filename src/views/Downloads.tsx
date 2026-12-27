@@ -11,10 +11,10 @@ import { errorText, t } from "../i18n";
 import { Layer, useInput } from "../input";
 import { openGameDetails, rescan, toast, useStore } from "../store";
 import {
-  entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
+  downloadInstall, downloadLinks, entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
   sortEntries, torboxAccount, torboxAdd, torboxConnect, torboxDownloads, torboxForget, torboxInstall,
   torboxInstallArchive, torboxJobs, torboxRemove, torboxCancel, watchKey, watchTorboxJobs, WATCH_REFRESH_MS,
-  type InstallJob, type TorboxAccount, type TorboxEntry, type TorboxKind,
+  type InstallJob, type PageLink, type TorboxAccount, type TorboxEntry, type TorboxKind,
 } from "../torbox";
 import { unwatchDownload, watchDownload, watchedDownloads } from "../torboxWatch";
 import type { Listing, PickEntry } from "../types";
@@ -29,6 +29,7 @@ type Row =
   | { key: string; kind: "auto" }
   | { key: string; kind: "add" }
   | { key: string; kind: "archive" }
+  | { key: string; kind: "link" }
   | { key: string; kind: "refresh" }
   | { key: string; kind: "entry"; entry: TorboxEntry }
   | { key: string; kind: "job"; job: InstallJob };
@@ -38,6 +39,14 @@ function Bar({ value }: { value: number | null }) {
   return <div className={`downloads-bar${value === null ? " is-unknown" : ""}`} aria-hidden="true">
     <span style={value === null ? undefined : { width: `${Math.round(value * 100)}%` }} />
   </div>;
+}
+
+function hostOf(url: string) {
+  try {
+    return new URL(url).host;
+  } catch {
+    return "";
+  }
 }
 
 function entryDetail(entry: TorboxEntry) {
@@ -156,6 +165,41 @@ function Picker({ mode, start, onFolder, onArchive, onClose }: {
   </div>;
 }
 
+/** The files a page offers, listed the way the folder browser lists its own. */
+function LinkPanel({ page, links, onPick, onClose }: {
+  page: string;
+  links: PageLink[];
+  onPick: (link: PageLink) => void;
+  onClose: () => void;
+}) {
+  const [index, setIndex] = useState(0);
+  const rows = useRef<HTMLDivElement>(null);
+  useEffect(() => { rows.current?.querySelector(".is-focused")?.scrollIntoView({ block: "nearest" }); }, [index]);
+  useInput((action) => {
+    if (action === "b") return onClose();
+    if (action === "up") return index > 0 ? setIndex(index - 1) : "edge";
+    if (action === "down") return index < links.length - 1 ? setIndex(index + 1) : "edge";
+    if (action === "a" && links[index]) return onPick(links[index]);
+    return "silent";
+  }, Layer.modal);
+  useHints([["a", t("Select")], ["b", t("Cancel")]], Layer.modal);
+  return <div className="downloads-backdrop">
+    <div className="downloads-picker" role="dialog" aria-label={t("Choose the archive")}>
+      <p className="downloads-path">{page}</p>
+      <div className="downloads-rows" ref={rows}>
+        {links.map((link, position) => (
+          <button key={link.url} type="button" className={`downloads-row${position === index ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); onPick(link); }}>
+            <AsterIcon name="archive" />
+            <span className="downloads-row-title">{link.name}</span>
+            <span className="downloads-row-detail">{hostOf(link.url)}</span>
+          </button>
+        ))}
+      </div>
+    </div>
+  </div>;
+}
+
 /**
  * Downloads: what TorBox holds for this player, and the install that turns one of them into a game
  * in the library — unpacked into the folder they choose, with the program found inside it.
@@ -170,7 +214,9 @@ export function Downloads({ active }: { active: boolean }) {
   const [queueError, setQueueError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
   const [typing, setTyping] = useState(false);
-  const [picker, setPicker] = useState<{ mode: "folder" | "archive"; pending?: TorboxEntry } | null>(null);
+  const [linkTyping, setLinkTyping] = useState(false);
+  const [linkPage, setLinkPage] = useState<{ page: string; links: PageLink[] } | null>(null);
+  const [picker, setPicker] = useState<{ mode: "folder" | "archive"; pending?: TorboxEntry; pendingLink?: PageLink } | null>(null);
   const [confirming, setConfirming] = useState<{ kind: "remove"; entry: TorboxEntry } | { kind: "forget" } | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const autoInstall = useStore((state) => state.settings?.aster?.autoInstallDownloads === true);
@@ -260,6 +306,7 @@ export function Downloads({ active }: { active: boolean }) {
         { key: "auto", kind: "auto" },
         { key: "add", kind: "add" },
         { key: "archive", kind: "archive" },
+        { key: "link", kind: "link" },
         { key: "refresh", kind: "refresh" },
       );
       for (const entry of entries ?? []) list.push({ key: `entry:${entry.kind}:${entry.id}`, kind: "entry", entry });
@@ -314,6 +361,41 @@ export function Downloads({ active }: { active: boolean }) {
     submitSource(text);
   };
 
+  /** Installs a file from a link, once there is somewhere to put it. */
+  const installLink = (link: PageLink, folder = destination) => {
+    setLinkPage(null);
+    if (!folder) {
+      toast(t("Choose where the games go first"), "info");
+      return setPicker({ mode: "folder", pendingLink: link });
+    }
+    const name = folderName(link.name.replace(/\.[^.]+$/, ""));
+    downloadInstall({ url: link.url, name: name || undefined, folder })
+      .then((job) => setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]))
+      .catch((error) => toast(errorText(error), "warn"));
+  };
+
+  /** A link the player pasted: the file itself, or a page whose files are offered. */
+  const submitPageUrl = (value: string | null) => {
+    setLinkTyping(false);
+    const url = (value ?? "").trim();
+    if (!url) return;
+    downloadLinks(url)
+      .then((found) => {
+        if (!found.length) return toast(t("No file link on that page"), "warn");
+        // The link was already a file: nothing to choose.
+        if (found.length === 1 && found[0].url === url) return installLink(found[0]);
+        setLinkPage({ page: url, links: found });
+      })
+      .catch((error) => toast(errorText(error), "warn"));
+  };
+
+  /** The same one press, for a page or a file on the web. */
+  const pastePage = async () => {
+    const text = (await api.readClipboard().catch(() => "")).trim();
+    if (!text) return toast(t("The clipboard is empty"), "warn");
+    submitPageUrl(text);
+  };
+
   const refresh = () => {
     torboxDownloads()
       .then((found) => { setEntries(sortEntries(found)); setQueueError(null); })
@@ -338,6 +420,7 @@ export function Downloads({ active }: { active: boolean }) {
     }
     if (row.kind === "add") return setTyping(true);
     if (row.kind === "archive") return setPicker({ mode: "archive" });
+    if (row.kind === "link") return setLinkTyping(true);
     if (row.kind === "refresh") return refresh();
     if (row.kind === "entry") {
       if (!row.entry.ready) return toast(t("TorBox is still getting this one"), "info");
@@ -355,19 +438,20 @@ export function Downloads({ active }: { active: boolean }) {
     }
   };
 
-  const busy = connecting || typing || !!picker || !!confirming;
+  const busy = connecting || typing || linkTyping || !!linkPage || !!picker || !!confirming;
   useInput((action) => {
     if (action === "up") return at > 0 ? setIndex(at - 1) : "edge";
     if (action === "down") return at < rows.length - 1 ? setIndex(at + 1) : "edge";
     if (action === "a" && rows[at]) return activate(rows[at]);
     if (action === "x" && rows[at]?.kind === "add") return void pasteLink();
+    if (action === "x" && rows[at]?.kind === "link") return void pastePage();
     if (action === "x" && rows[at]?.kind === "entry") return setConfirming({ kind: "remove", entry: (rows[at] as { entry: TorboxEntry }).entry });
     if (action === "x" && rows[at]?.kind === "job") return activate(rows[at]!);
     if (action === "y") return refresh();
     return false;
   }, Layer.view, active && !busy);
   const hints: Hint[] = [["a", t("Select")]];
-  if (rows[at]?.kind === "add") hints.push(["x", t("Paste from clipboard")]);
+  if (rows[at]?.kind === "add" || rows[at]?.kind === "link") hints.push(["x", t("Paste from clipboard")]);
   if (rows[at]?.kind === "entry") hints.push(["x", t("Remove")]);
   if (linked) hints.push(["y", t("Refresh")]);
   useHints(hints, Layer.view, active && !busy);
@@ -422,11 +506,14 @@ export function Downloads({ active }: { active: boolean }) {
             <span className="downloads-row-detail">{autoInstall ? t("On") : t("Off")}{autoInstall && watching > 0 ? ` · ${watching}` : ""}</span>
           </button>;
         }
-        if (row.kind === "add" || row.kind === "archive" || row.kind === "refresh") {
-          const label = row.kind === "add" ? t("Add a download") : row.kind === "archive" ? t("Install an archive from this PC") : t("Refresh");
+        if (row.kind === "add" || row.kind === "archive" || row.kind === "link" || row.kind === "refresh") {
+          const label = row.kind === "add" ? t("Add a download")
+            : row.kind === "archive" ? t("Install an archive from this PC")
+              : row.kind === "link" ? t("Install from a link")
+                : t("Refresh");
           return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
             onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name={row.kind === "add" ? "addGame" : row.kind === "archive" ? "archive" : "libraryRefresh"} />
+            <AsterIcon name={row.kind === "add" ? "addGame" : row.kind === "archive" ? "archive" : row.kind === "link" ? "link" : "libraryRefresh"} />
             <span className="downloads-row-title">{label}</span>
           </button>;
         }
@@ -468,13 +555,20 @@ export function Downloads({ active }: { active: boolean }) {
     {typing && <TextPrompt title={t("Add a download")} hint={t("Paste a magnet link, an NZB link or a link to a file")}
       initial="" maxLength={8192} onDone={submitSource} />}
 
+    {linkTyping && <TextPrompt title={t("Install from a link")} hint={t("Paste the link to a game, or to the page it is on")}
+      initial="" maxLength={2048} onDone={submitPageUrl} />}
+
+    {linkPage && <LinkPanel page={linkPage.page} links={linkPage.links} onPick={installLink} onClose={() => setLinkPage(null)} />}
+
     {picker && <Picker mode={picker.mode} start={picker.mode === "folder" ? destination || null : null}
       onClose={() => setPicker(null)}
       onFolder={(folder) => {
         remember(folder);
         const pending = picker.pending;
+        const link = picker.pendingLink;
         setPicker(null);
         if (pending) install(pending, folder);
+        if (link) installLink(link, folder);
       }}
       onArchive={(archive) => {
         const name = folderName(archive.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "") || t("Game");

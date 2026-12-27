@@ -2,7 +2,8 @@ import { isTauri } from "./api";
 import { invoke } from "./asterApi";
 import {
   kindOfSource, nameOfSource,
-  type InstallJob, type InstallRequest, type TorboxAccount, type TorboxAdded, type TorboxEntry, type TorboxKind,
+  type InstallJob, type InstallRequest, type LinkRequest, type PageLink,
+  type TorboxAccount, type TorboxAdded, type TorboxEntry, type TorboxKind,
 } from "./downloads";
 
 export * from "./downloads";
@@ -33,6 +34,14 @@ export const torboxInstall = (request: InstallRequest) => (isTauri ? invoke<Inst
 
 export const torboxInstallArchive = (archive: string, name: string, folder: string) =>
   isTauri ? invoke<InstallJob>("torbox_install_archive", { request: { archive, name, folder } }) : mockStart(name || "Game", folder);
+
+/** The files a page offers, so one can be installed without leaving Aster. */
+export const downloadLinks = (url: string): Promise<PageLink[]> =>
+  isTauri ? invoke<PageLink[]>("download_links", { url }) : mockLinks(url);
+
+/** Installs a file from a link: the same pipeline as a TorBox download, without TorBox. */
+export const downloadInstall = (request: LinkRequest): Promise<InstallJob> =>
+  isTauri ? invoke<InstallJob>("download_install", { request }) : mockStart(request.name || "Game", request.folder);
 
 export const torboxJobs = () => (isTauri ? invoke<InstallJob[]>("torbox_jobs") : Promise.resolve(mockJobs));
 
@@ -114,6 +123,22 @@ function mockRemove(id: number) {
   const index = SAMPLE.findIndex(([, entryId]) => entryId === id);
   if (index >= 0) SAMPLE.splice(index, 1);
   return Promise.resolve();
+}
+
+function mockLinks(url: string): Promise<PageLink[]> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return Promise.reject("That is not a link");
+  }
+  const base = nameOfSource(parsed.toString()) || "Game";
+  if (/\.(zip|7z|rar|tar|gz)$/i.test(parsed.pathname)) return Promise.resolve([{ url: parsed.toString(), name: base }]);
+  // In the browser there is no page to read: two files stand in for the ones it would offer.
+  return Promise.resolve([
+    { url: `${parsed.origin}/files/${base}.zip`, name: `${base}.zip` },
+    { url: `${parsed.origin}/files/${base} setup.rar`, name: `${base} setup.rar` },
+  ]);
 }
 
 /** The same steps the backend takes, at a speed that shows them. */
