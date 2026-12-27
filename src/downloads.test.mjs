@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, sortEntries, watchKey,
+  entryProgress, finishedSince, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, sortEntries, watchKey,
 } from "./downloads.ts";
 
 const entry = (overrides = {}) => ({
@@ -78,4 +78,38 @@ test("a download is known by its kind and TorBox's id for it", () => {
   assert.equal(watchKey("torrent", 12), "torrent:12");
   assert.equal(watchKey("usenet", 12), "usenet:12");
   assert.notEqual(watchKey("torrent", 12), watchKey("link", 12));
+});
+
+test("an install that finishes is announced once, and only while the page is watching", () => {
+  const seen = new Map();
+  const running = job({ id: 7, phase: "download", received: 10, total: 100 });
+  // Nothing is finished yet, but the job is now known.
+  assert.deepEqual(finishedSince([running], seen), []);
+  assert.equal(seen.get(7), "download");
+
+  const done = job({ id: 7, phase: "done", game: "Thing" });
+  assert.deepEqual(finishedSince([done], seen), [done]);
+  assert.equal(seen.get(7), "done");
+
+  // The next install's progress events keep arriving: the game before it is not news again.
+  const second = job({ id: 8, phase: "download", received: 0, total: 100 });
+  for (const received of [10, 20, 30, 40]) {
+    assert.deepEqual(finishedSince([done, second], seen), []); 
+  }
+});
+
+test("a job already done when the page first sees it is not announced", () => {
+  // Opening the page reads the installs of the session: the ones finished then are not news.
+  const seen = new Map();
+  const old = job({ id: 3, phase: "done", game: "Old game" });
+  assert.deepEqual(finishedSince([old], seen), []);
+  // A job that was running when the page opened still announces when it ends.
+  const late = job({ id: 4, phase: "extract" });
+  assert.deepEqual(finishedSince([old, late], seen), []);
+  const ended = job({ id: 4, phase: "done", game: "Late game" });
+  assert.deepEqual(finishedSince([old, ended], seen), [ended]);
+  // A cancelled or failed install announces nothing, whatever it ends as.
+  const failing = job({ id: 5, phase: "download" });
+  finishedSince([failing], seen);
+  assert.deepEqual(finishedSince([job({ id: 5, phase: "failed", message: "no" })], seen), []);
 });

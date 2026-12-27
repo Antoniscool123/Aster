@@ -124,6 +124,23 @@ export function jobProgress(job: InstallJob): number | null {
   return Math.min(1, Math.max(0, job.received / job.total));
 }
 
+/**
+ * The installs that have just finished, each of them once: `seen` holds the phase every job was
+ * last known by, and is updated as the list is read. A job that is already done the first time it
+ * is seen was finished before the page looked, and is not news — without that, opening the page
+ * would announce every game installed since Aster started, and every progress event of the next
+ * install would announce the one before it again.
+ */
+export function finishedSince(jobs: InstallJob[], seen: Map<number, JobPhase>): InstallJob[] {
+  const fresh: InstallJob[] = [];
+  for (const job of jobs) {
+    const was = seen.get(job.id);
+    seen.set(job.id, job.phase);
+    if (job.phase === "done" && job.game && was !== undefined && was !== "done") fresh.push(job);
+  }
+  return fresh;
+}
+
 export function jobRunning(job: InstallJob): boolean {
   return job.phase === "download" || job.phase === "extract" || job.phase === "import";
 }

@@ -13,11 +13,11 @@ import { Layer, useInput } from "../input";
 import { ease, spring } from "../motion";
 import { openGameDetails, rescan, toast, useStore } from "../store";
 import {
-  downloadInstall, downloadLinks, entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
+  downloadInstall, downloadLinks, entryProgress, finishedSince, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
   sortEntries, torboxAccount, torboxAdd, torboxConnect, torboxDownloads, torboxForget, torboxInstall,
   torboxAddTorrent, torboxInstallArchive, torboxJobs, torboxRemove, torboxCancel, torrentFolder, watchKey,
   watchTorboxJobs, WATCH_REFRESH_MS, downloadDelete,
-  type InstallJob, type PageLink, type TorboxAccount, type TorboxEntry, type TorboxKind,
+  type InstallJob, type JobPhase, type PageLink, type TorboxAccount, type TorboxEntry, type TorboxKind,
 } from "../torbox";
 import { unwatchDownload, watchDownload, watchedDownloads } from "../torboxWatch";
 import type { Game, Listing, PickEntry } from "../types";
@@ -460,12 +460,15 @@ export function Downloads({ active }: { active: boolean }) {
     }
   }, [jobs]);
 
+  // An install that has just finished is announced once: the events of the next install arrive
+  // every quarter of a second, and each one used to say the last game had arrived all over again.
+  const phases = useRef(new Map<number, JobPhase>());
   useEffect(() => {
-    const done = jobs.filter((job) => job.phase === "done" && job.game);
-    if (!done.length) return;
-    const newest = done[done.length - 1];
-    if (newest.game && !useStore.getState().games.some((game) => game.name === newest.game)) {
-      toast(t("{name} is in your library", { name: newest.game }), "good");
+    const library = useStore.getState().games;
+    for (const job of finishedSince(jobs, phases.current)) {
+      // A game the library already has needs no announcement: it was installed before.
+      if (!job.game || library.some((game) => game.name === job.game)) continue;
+      toast(t("{name} is in your library", { name: job.game }), "good");
       void rescan(true);
     }
   }, [jobs]);
