@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { patchAster } from "../aster";
 import { ActionConfirmation } from "../components/ActionConfirmation";
 import { AsterIcon } from "../components/AsterIcon";
 import { AsterLoader } from "../components/AsterLoader";
-import { useHints, type Hint } from "../components/Hints";
+import { HintGlyphButton, useHints, type Hint } from "../components/Hints";
 import { KeyFlow } from "../components/KeyFlow";
 import { TextPrompt } from "../components/TextPrompt";
 import { errorText, t } from "../i18n";
@@ -25,6 +25,20 @@ import "./downloads.css";
 const ARCHIVE = /\.(zip|7z|rar|r\d\d|\d{3}|tar|gz|tgz|bz2|xz|cab|iso)$/i;
 const TORRENT = /\.torrent$/i;
 
+/** The four places the page has, in the order the tabs show them. */
+type Page = "queue" | "installs" | "installed" | "setup";
+
+const PAGES: { id: Page; label: string; icon: string }[] = [
+  { id: "queue", label: "Queue", icon: "download" },
+  { id: "installs", label: "Installs", icon: "restore" },
+  { id: "installed", label: "Installed", icon: "library" },
+  { id: "setup", label: "Setup", icon: "settings" },
+];
+
+/** How many rows a page of a list holds: enough to read at a glance, short enough to walk. */
+const QUEUE_PAGE = 6;
+const INSTALLED_PAGE = 8;
+
 type Row =
   | { key: string; kind: "account" }
   | { key: string; kind: "destination" }
@@ -38,10 +52,51 @@ type Row =
   | { key: string; kind: "entry"; entry: TorboxEntry }
   | { key: string; kind: "job"; job: InstallJob };
 
+/** Bytes, with nothing standing in for a zero that is real: an install starts at 0 of 3 GB. */
+function amount(bytes: number) {
+  return bytes > 0 ? size(bytes) : "0";
+}
+
+function percentText(value: number) {
+  return `${Math.round(value * 100)}%`;
+}
+
 /** A bar that fills, or one that only moves when the step can't say how far along it is. */
-function Bar({ value }: { value: number | null }) {
-  return <div className={`downloads-bar${value === null ? " is-unknown" : ""}`} aria-hidden="true">
+function Bar({ value, tall }: { value: number | null; tall?: boolean }) {
+  return <div className={`downloads-bar${tall ? " is-tall" : ""}${value === null ? " is-unknown" : ""}`} aria-hidden="true">
     <span style={value === null ? undefined : { width: `${Math.round(value * 100)}%` }} />
+  </div>;
+}
+
+/** The three steps every install takes, whichever one it is on. */
+const STEPS: { phase: InstallJob["phase"]; label: string }[] = [
+  { phase: "download", label: "Download" },
+  { phase: "extract", label: "Unpack" },
+  { phase: "import", label: "Add" },
+];
+
+function Steps({ phase }: { phase: InstallJob["phase"] }) {
+  const current = STEPS.findIndex((step) => step.phase === phase);
+  return <span className="downloads-steps" aria-hidden="true">
+    {STEPS.map((step, position) => {
+      const reached = phase === "done" || (current >= 0 && position < current);
+      const state = reached ? " is-done" : position === current ? " is-now" : "";
+      return <span key={step.phase} className={`downloads-step${state}`}>
+        <span className="downloads-step-dot" />
+        {t(step.label)}
+      </span>;
+    })}
+  </span>;
+}
+
+/** One press and a page of the list turns; the arrows say which page this is. */
+function Pager({ at, pages, onTurn }: { at: number; pages: number; onTurn: (step: number) => void }) {
+  return <div className="downloads-pager">
+    <button type="button" className="downloads-pager-arrow" aria-label={t("Previous")}
+      aria-disabled={at <= 0} onClick={() => at > 0 && onTurn(-1)}>‹</button>
+    <span className="downloads-pager-text">{t("Page {n} of {m}", { n: at + 1, m: pages })}</span>
+    <button type="button" className="downloads-pager-arrow" aria-label={t("Next")}
+      aria-disabled={at >= pages - 1} onClick={() => at < pages - 1 && onTurn(1)}>›</button>
   </div>;
 }
 
@@ -53,19 +108,19 @@ function hostOf(url: string) {
   }
 }
 
+function entryState(entry: TorboxEntry) {
+  if (entry.ready) return t("Ready to install");
+  if (entry.state === "stalled") return t("Stalled in TorBox");
+  if (entry.state === "paused") return t("Paused in TorBox");
+  return t("Downloading in TorBox");
+}
+
 function entryDetail(entry: TorboxEntry) {
   if (entry.ready) return size(entry.size);
   const parts = [size(entry.size)];
   if (entry.speed > 0) parts.push(speedText(entry.speed));
   if (entry.eta) parts.push(timeLeft(entry.eta));
   return parts.join(" · ");
-}
-
-function entryState(entry: TorboxEntry) {
-  if (entry.ready) return t("Ready to install");
-  if (entry.state === "stalled") return t("Stalled in TorBox");
-  if (entry.state === "paused") return t("Paused in TorBox");
-  return t("Downloading in TorBox");
 }
 
 function jobText(job: InstallJob) {
@@ -82,6 +137,69 @@ function jobText(job: InstallJob) {
     }
     case "cancelled": return t("The install was cancelled");
   }
+}
+
+/** What the download step can say about itself: how much is here, how fast, how much longer. */
+function downloadDetail(job: InstallJob, rate: number) {
+  const parts = [job.total > 0 ? `${amount(job.received)} / ${amount(job.total)}` : amount(job.received)];
+  if (rate > 0 && Number.isFinite(rate)) {
+    parts.push(speedText(rate));
+    if (job.total > job.received) parts.push(timeLeft((job.total - job.received) / rate));
+  }
+  return parts.join(" · ");
+}
+
+/**
+ * The speed of an install, measured here: the backend says how many bytes have arrived as often as
+ * it likes, and the page turns that into a rate nobody has to trust it for.
+ */
+function useRates(jobs: InstallJob[]) {
+  const samples = useRef(new Map<number, { bytes: number; at: number; rate: number }>());
+  const [rates, setRates] = useState<Record<number, number>>({});
+  useEffect(() => {
+    const now = performance.now();
+    const next: Record<number, number> = {};
+    for (const job of jobs) {
+      if (job.phase !== "download") {
+        samples.current.delete(job.id);
+        continue;
+      }
+      const last = samples.current.get(job.id);
+      if (!last) {
+        samples.current.set(job.id, { bytes: job.received, at: now, rate: 0 });
+        continue;
+      }
+      const seconds = (now - last.at) / 1000;
+      if (seconds < 0.4) {
+        next[job.id] = last.rate;
+        continue;
+      }
+      const instant = Math.max(0, (job.received - last.bytes) / seconds);
+      const rate = last.rate > 0 ? last.rate * 0.65 + instant * 0.35 : instant;
+      samples.current.set(job.id, { bytes: job.received, at: now, rate });
+      next[job.id] = rate;
+    }
+    setRates(next);
+  }, [jobs]);
+  return rates;
+}
+
+/** An install still running: the whole row is its own progress, from the step it is on to the rate. */
+function NowCard({ job, rate, focused, onPress }: {
+  job: InstallJob; rate: number; focused: boolean; onPress: () => void;
+}) {
+  const progress = jobProgress(job);
+  const detail = job.phase === "download" ? downloadDetail(job, rate) : jobText(job);
+  return <button type="button" className={`downloads-now${focused ? " is-focused" : ""}`} onClick={onPress}>
+    <span className="downloads-now-head">
+      <AsterIcon name="download" />
+      <span className="downloads-now-name">{job.name}</span>
+      {progress !== null && <span className="downloads-now-percent">{percentText(progress)}</span>}
+    </span>
+    <Bar value={progress} tall />
+    <span className="downloads-now-detail">{detail}</span>
+    <Steps phase={job.phase} />
+  </button>;
 }
 
 /** Folders to choose where a game goes, or the archive to unpack, from the same browser. */
@@ -214,6 +332,11 @@ function LinkPanel({ page, links, onPick, onClose }: {
 /**
  * Downloads: what TorBox holds for this player, and the install that turns one of them into a game
  * in the library — unpacked into the folder they choose, with the program found inside it.
+ *
+ * Four pages, because there are four things to do here: watch what TorBox is fetching, watch what
+ * Aster is installing, see what came out of it, and set the few things that stay the same. LB and RB
+ * turn the pages; left and right turn the pages of a list; the header carries the install that is
+ * running wherever the player is.
  */
 export function Downloads({ active }: { active: boolean }) {
   const savedFolder = useStore((state) => state.settings?.aster?.installFolder ?? "");
@@ -221,6 +344,9 @@ export function Downloads({ active }: { active: boolean }) {
   const [account, setAccount] = useState<TorboxAccount | null>(null);
   const [entries, setEntries] = useState<TorboxEntry[] | null>(null);
   const [jobs, setJobs] = useState<InstallJob[]>([]);
+  const [page, setPage] = useState<Page>("queue");
+  const [queuePage, setQueuePage] = useState(0);
+  const [gamesPage, setGamesPage] = useState(0);
   const [index, setIndex] = useState(0);
   const [queueError, setQueueError] = useState<string | null>(null);
   const [connecting, setConnecting] = useState(false);
@@ -255,12 +381,12 @@ export function Downloads({ active }: { active: boolean }) {
   }, []);
 
   /** The games Aster installed into this folder: the ones it can delete again. */
-  const installed = useMemo(() => {
+  const installed = (() => {
     const root = destination.replace(/[\\/]+$/, "").toLowerCase();
     if (!root) return [];
     return games.filter((game) => game.source === "custom" && !!game.installDir
       && game.installDir.toLowerCase().startsWith(`${root}\\`));
-  }, [games, destination]);
+  })();
 
   // The account, once, and the installs that were already running.
   useEffect(() => {
@@ -326,32 +452,67 @@ export function Downloads({ active }: { active: boolean }) {
     }
   }, [jobs]);
 
-  const rows: Row[] = useMemo(() => {
-    const list: Row[] = [{ key: "account", kind: "account" }];
-    if (account?.linked) {
-      list.push(
+  const running = jobs.filter(jobRunning);
+  const past = jobs.filter((job) => !jobRunning(job)).sort((a, b) => b.id - a.id);
+  const rates = useRates(jobs);
+  const now = running[0];
+  const queue = entries ?? [];
+  const queuePages = Math.max(1, Math.ceil(queue.length / QUEUE_PAGE));
+  const queueAt = Math.min(queuePage, queuePages - 1);
+  const gamePages = Math.max(1, Math.ceil(installed.length / INSTALLED_PAGE));
+  const gamesAt = Math.min(gamesPage, gamePages - 1);
+
+  const rows: Row[] = (() => {
+    if (page === "setup") {
+      return [
+        { key: "account", kind: "account" },
         { key: "destination", kind: "destination" },
         { key: "auto", kind: "auto" },
-        { key: "add", kind: "add" },
-        { key: "torrent", kind: "torrent" },
-        { key: "archive", kind: "archive" },
-        { key: "link", kind: "link" },
         { key: "refresh", kind: "refresh" },
-      );
-      for (const entry of entries ?? []) list.push({ key: `entry:${entry.kind}:${entry.id}`, kind: "entry", entry });
-      // A finished install gives way to the game itself, which is the row that can delete it.
-      const ready = new Set(installed.map((game) => game.name));
-      for (const job of jobs) {
-        if (job.phase === "done" && job.game && ready.has(job.game)) continue;
-        list.push({ key: `job:${job.id}`, kind: "job", job });
-      }
-      for (const game of installed) list.push({ key: `game:${game.id}`, kind: "game", game });
+      ];
+    }
+    if (page === "installs") {
+      return [...running, ...past].map((job) => ({ key: `job:${job.id}`, kind: "job" as const, job }));
+    }
+    if (page === "installed") {
+      return installed.slice(gamesAt * INSTALLED_PAGE, gamesAt * INSTALLED_PAGE + INSTALLED_PAGE)
+        .map((game) => ({ key: `game:${game.id}`, kind: "game" as const, game }));
+    }
+    const list: Row[] = [];
+    if (!linked) list.push({ key: "account", kind: "account" });
+    list.push({ key: "add", kind: "add" }, { key: "torrent", kind: "torrent" }, { key: "archive", kind: "archive" }, { key: "link", kind: "link" });
+    for (const entry of queue.slice(queueAt * QUEUE_PAGE, queueAt * QUEUE_PAGE + QUEUE_PAGE)) {
+      list.push({ key: `entry:${entry.kind}:${entry.id}`, kind: "entry", entry });
     }
     return list;
-  }, [account?.linked, entries, jobs, installed]);
+  })();
 
   const at = Math.min(index, Math.max(0, rows.length - 1));
+  // A page starts at its first row; coming back to the tab strip never lands on a row that has gone.
+  useEffect(() => { setIndex(0); }, [page]);
   useEffect(() => { list.current?.querySelector(".is-focused")?.scrollIntoView({ block: "nearest" }); }, [at, rows.length]);
+
+  const shiftPage = (step: number) => {
+    const order = PAGES.map((entry) => entry.id);
+    setPage(order[(order.indexOf(page) + step + order.length) % order.length]);
+  };
+
+  /** Turns the page of the list in view: the queue or the games, whichever the page shows. */
+  const turnPage = (step: number) => {
+    if (page === "queue" && queuePages > 1) {
+      if (queueAt + step < 0 || queueAt + step >= queuePages) return "edge" as const;
+      setQueuePage(queueAt + step);
+      setIndex(0);
+      return;
+    }
+    if (page === "installed" && gamePages > 1) {
+      if (gamesAt + step < 0 || gamesAt + step >= gamePages) return "edge" as const;
+      setGamesPage(gamesAt + step);
+      setIndex(0);
+      return;
+    }
+    return false as const;
+  };
 
   const remember = (folder: string) => {
     setDestination(folder);
@@ -364,6 +525,7 @@ export function Downloads({ active }: { active: boolean }) {
     return torboxInstall({ kind: entry.kind as TorboxKind, id: entry.id, name, folder })
       .then((job) => {
         setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]);
+        setPage("installs");
         if (!key) return;
         installing.current.set(job.id, key);
         toast(t("{name} finished downloading — installing it", { name }), "good");
@@ -405,7 +567,7 @@ export function Downloads({ active }: { active: boolean }) {
     }
     const name = folderName(link.name.replace(/\.[^.]+$/, ""));
     downloadInstall({ url: link.url, name: name || undefined, folder })
-      .then((job) => setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]))
+      .then((job) => { setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]); setPage("installs"); })
       .catch((error) => toast(errorText(error), "warn"));
   };
 
@@ -491,22 +653,33 @@ export function Downloads({ active }: { active: boolean }) {
   };
 
   const busy = connecting || typing || linkTyping || !!linkPage || !!picker || !!confirming;
+  const focused = rows[at];
   useInput((action) => {
+    if (action === "lb") return shiftPage(-1);
+    if (action === "rb") return shiftPage(1);
+    if (action === "left") return turnPage(-1);
+    if (action === "right") return turnPage(1);
     if (action === "up") return at > 0 ? setIndex(at - 1) : "edge";
     if (action === "down") return at < rows.length - 1 ? setIndex(at + 1) : "edge";
-    if (action === "a" && rows[at]) return activate(rows[at]);
-    if (action === "x" && rows[at]?.kind === "add") return void pasteLink();
-    if (action === "x" && rows[at]?.kind === "link") return void pastePage();
-    if (action === "x" && rows[at]?.kind === "entry") return setConfirming({ kind: "remove", entry: (rows[at] as { entry: TorboxEntry }).entry });
-    if (action === "x" && rows[at]?.kind === "job") return activate(rows[at]!);
-    if (action === "x" && rows[at]?.kind === "game") return setConfirming({ kind: "delete", game: (rows[at] as { game: Game }).game });
-    if (action === "y") return refresh();
+    if (action === "a" && focused) return activate(focused);
+    if (action === "x" && focused?.kind === "add") return void pasteLink();
+    if (action === "x" && focused?.kind === "link") return void pastePage();
+    if (action === "x" && focused?.kind === "entry") return setConfirming({ kind: "remove", entry: focused.entry });
+    if (action === "x" && focused?.kind === "job") return activate(focused);
+    if (action === "x" && focused?.kind === "game") return setConfirming({ kind: "delete", game: focused.game });
+    if (action === "y" && linked) return refresh();
     return false;
   }, Layer.view, active && !busy);
-  const hints: Hint[] = [["a", t("Select")]];
-  if (rows[at]?.kind === "add" || rows[at]?.kind === "link") hints.push(["x", t("Paste from clipboard")]);
-  if (rows[at]?.kind === "entry") hints.push(["x", t("Remove")]);
-  if (rows[at]?.kind === "game") hints.push(["x", t("Delete")]);
+
+  const hints: Hint[] = [[["lb", "rb"], t("Tabs")]];
+  if (focused?.kind === "job" && jobRunning(focused.job)) hints.push(["a", t("Cancel")]);
+  else hints.push(["a", t("Select")]);
+  const listPages = page === "queue" ? queuePages : page === "installed" ? gamePages : 1;
+  if (listPages > 1) hints.push(["dpadx", t("Pages")]);
+  if (focused?.kind === "add" || focused?.kind === "link") hints.push(["x", t("Paste from clipboard")]);
+  if (focused?.kind === "entry") hints.push(["x", t("Remove")]);
+  if (focused?.kind === "game") hints.push(["x", t("Delete")]);
+  if (focused?.kind === "job" && !jobRunning(focused.job)) hints.push(["a", t("Select")]);
   if (linked) hints.push(["y", t("Refresh")]);
   useHints(hints, Layer.view, active && !busy);
 
@@ -527,84 +700,156 @@ export function Downloads({ active }: { active: boolean }) {
       .catch((error) => toast(errorText(error), "warn"));
   };
 
+  const renderRow = (row: Row, position: number) => {
+    const isFocused = position === at;
+    const focus = () => setIndex(position);
+    if (row.kind === "account") {
+      return <button key={row.key} type="button" className={`downloads-row downloads-account${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <AsterIcon name="cloud" />
+        <span className="downloads-row-title">{account?.linked ? t("TorBox is connected") : t("TorBox")}</span>
+        <span className="downloads-row-detail">{account?.linked ? [account.email, account.plan].filter(Boolean).join(" · ") : t("Connect TorBox")}</span>
+      </button>;
+    }
+    if (row.kind === "destination") {
+      return <button key={row.key} type="button" className={`downloads-row${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <AsterIcon name="folder" />
+        <span className="downloads-row-title">{t("Where games go")}</span>
+        <span className="downloads-row-detail">{destination || t("Choose folder")}</span>
+      </button>;
+    }
+    if (row.kind === "auto") {
+      return <button key={row.key} type="button" className={`downloads-row${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <AsterIcon name={autoInstall ? "check" : "restore"} />
+        <span className="downloads-row-title">{t("Install downloads on their own")}</span>
+        <span className="downloads-row-detail">{autoInstall ? t("On") : t("Off")}{autoInstall && watching > 0 ? ` · ${watching}` : ""}</span>
+      </button>;
+    }
+    if (row.kind === "refresh") {
+      return <button key={row.key} type="button" className={`downloads-row${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <AsterIcon name="libraryRefresh" />
+        <span className="downloads-row-title">{t("Refresh")}</span>
+        <span className="downloads-row-detail">{queueError ?? ""}</span>
+      </button>;
+    }
+    if (row.kind === "add" || row.kind === "torrent" || row.kind === "archive" || row.kind === "link") {
+      const label = row.kind === "add" ? t("Add a download")
+        : row.kind === "torrent" ? t("Add a torrent file")
+          : row.kind === "archive" ? t("Install an archive from this PC")
+            : t("Install from a link");
+      const icon = row.kind === "add" ? "addGame" : row.kind === "torrent" ? "download" : row.kind === "archive" ? "archive" : "link";
+      return <button key={row.key} type="button" className={`downloads-tile${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <AsterIcon name={icon} />
+        <span className="downloads-tile-label">{label}</span>
+      </button>;
+    }
+    if (row.kind === "entry") {
+      const entry = row.entry;
+      const progress = entryProgress(entry);
+      return <button key={row.key} type="button" className={`downloads-row downloads-download${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <AsterIcon name={entry.kind === "torrent" ? "download" : entry.kind === "usenet" ? "archive" : "link"} />
+        <span className="downloads-row-title">{entry.name}</span>
+        <span className="downloads-row-detail">
+          <span className={`downloads-state${entry.ready ? " is-ready" : ""}`}>{entryState(entry)}</span>
+          {` · ${percentText(progress)} · ${entryDetail(entry)}`}
+        </span>
+        <Bar value={progress} />
+      </button>;
+    }
+    if (row.kind === "game") {
+      return <button key={row.key} type="button" className={`downloads-row downloads-installed${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <AsterIcon name="folder" />
+        <span className="downloads-row-title">{row.game.name}</span>
+        <span className="downloads-row-detail">{row.game.installDir}</span>
+      </button>;
+    }
+    const job = row.job;
+    if (jobRunning(job)) {
+      return <NowCard key={row.key} job={job} rate={rates[job.id] ?? 0} focused={isFocused}
+        onPress={() => { focus(); activate(row); }} />;
+    }
+    return <button key={row.key} type="button" className={`downloads-row downloads-job is-${job.phase}${isFocused ? " is-focused" : ""}`}
+      onClick={() => { focus(); activate(row); }}>
+      <AsterIcon name={job.phase === "done" ? "check" : job.phase === "failed" ? "warning" : "trash"} />
+      <span className="downloads-row-title">{job.name}</span>
+      <span className="downloads-row-detail">{jobText(job)}</span>
+    </button>;
+  };
+
+  const counts: Record<Page, number> = {
+    queue: queue.filter((entry) => entry.ready).length,
+    installs: running.length,
+    installed: installed.length,
+    setup: 0,
+  };
+
+  const pageBody = (() => {
+    if (page === "installs") {
+      return <>
+        <div className="downloads-list">{rows.map(renderRow)}</div>
+        {!rows.length && <p className="downloads-empty">{t("Nothing is downloading right now")}</p>}
+      </>;
+    }
+    if (page === "installed") {
+      return <>
+        <div className="downloads-list">{rows.map(renderRow)}</div>
+        {!rows.length && <p className="downloads-empty">{t("Nothing is installed from Downloads yet")}</p>}
+        {gamePages > 1 && <Pager at={gamesAt} pages={gamePages} onTurn={turnPage} />}
+      </>;
+    }
+    if (page === "setup") {
+      return <div className="downloads-list">{rows.map(renderRow)}</div>;
+    }
+    // The queue: the account first when there is none, then the four ways in, then what TorBox holds.
+    const head = linked ? 0 : 1;
+    return <>
+      {rows.slice(0, head).map((row, offset) => renderRow(row, offset))}
+      <div className="downloads-actions">{rows.slice(head, head + 4).map((row, offset) => renderRow(row, head + offset))}</div>
+      <div className="downloads-list">{rows.slice(head + 4).map((row, offset) => renderRow(row, head + 4 + offset))}</div>
+      {linked && entries !== null && !queue.length && <p className="downloads-empty">{t("Nothing is waiting in TorBox. Add a download to start.")}</p>}
+      {linked && entries === null && !queueError && <div className="downloads-waiting"><AsterLoader /></div>}
+      {!linked && <p className="downloads-empty">{t("Connect TorBox with the API key from torbox.app/settings to see your downloads here.")}</p>}
+      {queuePages > 1 && <Pager at={queueAt} pages={queuePages} onTurn={turnPage} />}
+    </>;
+  })();
+
   return <main className="aster-tab-page downloads" aria-label={t("Downloads")}>
     <header className="downloads-head">
-      <h1>{t("Downloads")}</h1>
-      <p>{t("Aster unpacks what TorBox holds into the folder you choose, then adds the game to your library.")}</p>
+      <div className="downloads-head-text">
+        <h1>{t("Downloads")}</h1>
+        <p>{t("Aster unpacks what TorBox holds into the folder you choose, then adds the game to your library.")}</p>
+      </div>
+      {now && page !== "installs" && <button type="button" className="downloads-running" onClick={() => setPage("installs")}>
+        <AsterIcon name="download" />
+        <span className="downloads-running-name">{now.name}</span>
+        <span className="downloads-running-value">
+          {(() => { const progress = jobProgress(now); return progress === null ? t("Installing") : percentText(progress); })()}
+        </span>
+        <Bar value={jobProgress(now)} />
+      </button>}
     </header>
-    {queueError && <p className="downloads-error">{queueError}</p>}
-    <div className="downloads-rows" ref={list}>
-      {rows.map((row, position) => {
-        const focused = position === at;
-        if (row.kind === "account") {
-          return <button key={row.key} type="button" className={`downloads-row downloads-account${focused ? " is-focused" : ""}`}
-            onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name="cloud" />
-            <span className="downloads-row-title">{account?.linked ? t("TorBox is connected") : t("TorBox")}</span>
-            <span className="downloads-row-detail">{account?.linked ? [account.email, account.plan].filter(Boolean).join(" · ") : t("Connect TorBox")}</span>
-          </button>;
-        }
-        if (row.kind === "destination") {
-          return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
-            onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name="folder" />
-            <span className="downloads-row-title">{t("Where games go")}</span>
-            <span className="downloads-row-detail">{destination || t("Choose folder")}</span>
-          </button>;
-        }
-        if (row.kind === "auto") {
-          return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
-            onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name={autoInstall ? "check" : "restore"} />
-            <span className="downloads-row-title">{t("Install downloads on their own")}</span>
-            <span className="downloads-row-detail">{autoInstall ? t("On") : t("Off")}{autoInstall && watching > 0 ? ` · ${watching}` : ""}</span>
-          </button>;
-        }
-        if (row.kind === "add" || row.kind === "torrent" || row.kind === "archive" || row.kind === "link" || row.kind === "refresh") {
-          const label = row.kind === "add" ? t("Add a download")
-            : row.kind === "torrent" ? t("Add a torrent file")
-              : row.kind === "archive" ? t("Install an archive from this PC")
-                : row.kind === "link" ? t("Install from a link")
-                  : t("Refresh");
-          return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
-            onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name={row.kind === "add" ? "addGame" : row.kind === "torrent" ? "download" : row.kind === "archive" ? "archive" : row.kind === "link" ? "link" : "libraryRefresh"} />
-            <span className="downloads-row-title">{label}</span>
-          </button>;
-        }
-        if (row.kind === "entry") {
-          const entry = row.entry;
-          return <button key={row.key} type="button" className={`downloads-row downloads-download${focused ? " is-focused" : ""}`}
-            onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name={entry.kind === "torrent" ? "download" : entry.kind === "usenet" ? "archive" : "link"} />
-            <span className="downloads-row-title">{entry.name}</span>
-            <span className="downloads-row-detail">{entryState(entry)} · {entryDetail(entry)}</span>
-            <Bar value={entryProgress(entry)} />
-          </button>;
-        }
-        if (row.kind === "game") {
-          return <button key={row.key} type="button" className={`downloads-row downloads-installed${focused ? " is-focused" : ""}`}
-            onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name="folder" />
-            <span className="downloads-row-title">{row.game.name}</span>
-            <span className="downloads-row-detail">{row.game.installDir}</span>
-          </button>;
-        }
-        const job = row.job;
-        return <button key={row.key} type="button" className={`downloads-row downloads-job is-${job.phase}${focused ? " is-focused" : ""}`}
-          onClick={() => { setIndex(position); activate(row); }}>
-          <AsterIcon name={job.phase === "done" ? "check" : job.phase === "failed" ? "warning" : job.phase === "cancelled" ? "trash" : "restore"} />
-          <span className="downloads-row-title">{job.name}</span>
-          <span className="downloads-row-detail">{jobText(job)}</span>
-          {jobRunning(job) && <Bar value={jobProgress(job)} />}
-        </button>;
-      })}
-      {account?.linked && entries && !entries.length && !jobs.length && <p className="downloads-empty">
-        {t("Nothing is waiting in TorBox. Add a download to start.")}
-      </p>}
-      {!account?.linked && <p className="downloads-empty">
-        {t("Connect TorBox with the API key from torbox.app/settings to see your downloads here.")}
-      </p>}
+
+    <nav className="downloads-tabs" role="group" aria-label={t("Tabs")}>
+      <HintGlyphButton button="lb" label={`${t("Tabs")} ←`} onActivate={() => shiftPage(-1)} />
+      {PAGES.map((entry) => <button key={entry.id} type="button" className={`downloads-tab${page === entry.id ? " is-active" : ""}`}
+        aria-pressed={page === entry.id} onClick={() => setPage(entry.id)}>
+        <AsterIcon name={entry.icon} />
+        <span className="downloads-tab-label">{t(entry.label)}</span>
+        {counts[entry.id] > 0 && <span className="downloads-tab-count">{counts[entry.id]}</span>}
+      </button>)}
+      <HintGlyphButton button="rb" label={`${t("Tabs")} →`} onActivate={() => shiftPage(1)} />
+    </nav>
+
+    {queueError && page !== "setup" && <p className="downloads-error">{queueError}</p>}
+
+    <div className={`downloads-page is-${page}`} ref={list}>
+      {pageBody}
     </div>
 
     {connecting && <KeyFlow service="TorBox" title={t("Connect TorBox")}
@@ -628,10 +873,10 @@ export function Downloads({ active }: { active: boolean }) {
       onClose={() => setPicker(null)}
       onFolder={(folder) => {
         remember(folder);
-        const pending = picker.pending;
+        const pendingEntry = picker.pending;
         const link = picker.pendingLink;
         setPicker(null);
-        if (pending) install(pending, folder);
+        if (pendingEntry) install(pendingEntry, folder);
         if (link) installLink(link, folder);
       }}
       onTorrent={addTorrent}
@@ -641,7 +886,7 @@ export function Downloads({ active }: { active: boolean }) {
         setPicker(null);
         if (!folder) { toast(t("Choose where the game goes first"), "warn"); return setPicker({ mode: "folder" }); }
         torboxInstallArchive(archive, name, folder)
-          .then((job) => setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]))
+          .then((job) => { setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]); setPage("installs"); })
           .catch((error) => toast(errorText(error), "warn"));
       }} />}
 

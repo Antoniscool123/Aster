@@ -80,6 +80,13 @@ const entries = [
   ["TorBox didn't accept this API key", "TorBox non ha accettato questa chiave API", "TorBox n’a pas accepté cette clé API", "TorBox hat diesen API-Schlüssel nicht angenommen", "TorBox no ha aceptado esta clave de API", "TorBox не принял этот ключ API"],
   ["TorBox is busy. Try again in a minute", "TorBox è occupato. Riprova tra un minuto", "TorBox est occupé. Réessaie dans une minute", "TorBox ist beschäftigt. Versuche es in einer Minute erneut", "TorBox está ocupado. Vuelve a intentarlo en un minuto", "TorBox занят. Повторите попытку через минуту"],
   ["Connect TorBox in Downloads first", "Collega prima TorBox in Download", "Connecte d’abord TorBox dans Téléchargements", "Verbinde TorBox zuerst in Downloads", "Conecta TorBox primero en Descargas", "Сначала подключите TorBox в разделе «Загрузки»"],
+  ["Queue", "In coda", "File d’attente", "Warteschlange", "En cola", "Очередь"],
+  ["Installs", "Installazioni", "Installations", "Installationen", "Instalaciones", "Установки"],
+  ["Setup", "Impostazioni", "Réglages", "Einrichtung", "Ajustes", "Настройка"],
+  ["Unpack", "Scompatta", "Décompresser", "Entpacken", "Descomprimir", "Распаковать"],
+  ["Page {n} of {m}", "Pagina {n} di {m}", "Page {n} sur {m}", "Seite {n} von {m}", "Página {n} de {m}", "Страница {n} из {m}"],
+  ["Nothing is downloading right now", "In questo momento non c’è nulla in download", "Rien n’est en cours de téléchargement", "Gerade wird nichts heruntergeladen", "Ahora mismo no se está descargando nada", "Сейчас ничего не загружается"],
+  ["Nothing is installed from Downloads yet", "Non c’è ancora nulla installato da Download", "Rien n’a encore été installé depuis Téléchargements", "Aus Downloads ist noch nichts installiert", "Todavía no hay nada instalado desde Descargas", "Из «Загрузок» пока ничего не установлено"],
 ];
 
 export const downloadsStrings: Record<string, Catalog> = Object.fromEntries(

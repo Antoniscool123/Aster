@@ -82,7 +82,7 @@ export function watchTorboxJobs(listener: (job: InstallJob) => void): () => void
 
 const mockListeners = new Set<(job: InstallJob) => void>();
 let mockJobs: InstallJob[] = [];
-let mockLinked = false;
+let mockLinked = true;
 let mockNext = 1;
 let mockAdds = 0;
 let mockEntriesLoaded = false;
@@ -103,17 +103,27 @@ function mockForget() {
   return Promise.resolve();
 }
 
-const SAMPLE: [TorboxKind, number, string, number, boolean][] = [
-  ["torrent", 4021, "Nightshift Delivery (2024) repack", 41_869_737_984, false],
-  ["link", 4022, "Little Ferry — demo.zip", 734_003_200, true],
+type Sample = { kind: TorboxKind; id: number; name: string; size: number; ready: boolean; state?: string };
+
+/** Enough of a queue to see the pages turn, and the states a download can be in. */
+const SAMPLE: Sample[] = [
+  { kind: "torrent", id: 4021, name: "Nightshift Delivery (2024) repack", size: 41_869_737_984, ready: false },
+  { kind: "link", id: 4022, name: "Little Ferry — demo.zip", size: 734_003_200, ready: true },
+  { kind: "torrent", id: 4023, name: "Megabonk-SteamRIP.com.rar", size: 1_284_000_000, ready: true },
+  { kind: "usenet", id: 4024, name: "Hollow Knight — GOG", size: 9_126_000_000, ready: false, state: "paused" },
+  { kind: "torrent", id: 4025, name: "Cathedral of Salt (2023)", size: 22_400_000_000, ready: true },
+  { kind: "link", id: 4026, name: "aster-soundtrack.flac", size: 402_000_000, ready: true },
+  { kind: "torrent", id: 4027, name: "Tin Road", size: 6_800_000_000, ready: false },
+  { kind: "link", id: 4028, name: "demo-windows.zip", size: 118_000_000, ready: true },
+  { kind: "torrent", id: 4029, name: "The Long Field (Director's Cut)", size: 33_600_000_000, ready: false, state: "stalled" },
 ];
 
 function mockEntries(): TorboxEntry[] {
   if (!mockLinked) return [];
   mockEntriesLoaded = true;
-  return SAMPLE.map(([kind, id, name, size, ready]) => ({
-    kind, id, name, size, received: ready ? size : Math.round(size * 0.38), speed: ready ? 0 : 11 * 1024 ** 2,
-    eta: ready ? null : 1_280, state: ready ? "completed" : "downloading", ready, files: [],
+  return SAMPLE.map(({ kind, id, name, size, ready, state }) => ({
+    kind, id, name, size, received: ready ? size : Math.round(size * 0.38), speed: ready || state ? 0 : 11 * 1024 ** 2,
+    eta: ready || state ? null : 1_280, state: state ?? (ready ? "completed" : "downloading"), ready, files: [],
   }));
 }
 
@@ -122,17 +132,17 @@ function mockAdd(source: string): Promise<TorboxAdded> {
   if (!kind) return Promise.reject("Paste a magnet link, an NZB link or a link to a file");
   const id = 4030 + SAMPLE.length;
   if (mockEntriesLoaded) {
-    const row: [TorboxKind, number, string, number, boolean] = [kind, id, nameOfSource(source) || "New download", 1_500_000_000, false];
+    const row: Sample = { kind, id, name: nameOfSource(source) || "New download", size: 1_500_000_000, ready: false };
     SAMPLE.unshift(row);
     // In the browser the download finishes by itself, so the rest of the page can be seen working.
-    window.setTimeout(() => { row[4] = true; }, 15_000);
+    window.setTimeout(() => { row.ready = true; row.state = "completed"; }, 15_000);
   }
   mockAdds += 1;
   return Promise.resolve({ id, hash: "", cached: mockAdds % 2 === 1 });
 }
 
 function mockRemove(id: number) {
-  const index = SAMPLE.findIndex(([, entryId]) => entryId === id);
+  const index = SAMPLE.findIndex((row) => row.id === id);
   if (index >= 0) SAMPLE.splice(index, 1);
   return Promise.resolve();
 }

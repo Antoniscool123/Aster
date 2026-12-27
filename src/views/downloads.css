@@ -1,28 +1,111 @@
-/* The Downloads page: the TorBox account, what it holds, and the installs running beside them. */
+/* The Downloads page: four pages of one thing — what TorBox holds, what Aster is installing,
+   what came out of it, and the few settings that stay the same. */
 
-.downloads { gap: .9rem; overflow: hidden; }
+.downloads { display: flex; flex-direction: column; gap: .8rem; overflow: hidden; }
 
-.downloads-head h1 { margin: 0; font-size: clamp(2.2rem, 3vw, 3.4rem); }
-.downloads-head p { margin: .35rem 0 0; max-inline-size: 62ch; color: var(--ink-2); }
+.downloads-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 1.4rem; }
+.downloads-head-text h1 { margin: 0; font-size: clamp(2.2rem, 3vw, 3.4rem); }
+.downloads-head-text p { margin: .35rem 0 0; max-inline-size: 62ch; color: var(--ink-2); }
 
-.downloads-rows {
+/* The install that is running, in the corner of every page but its own. */
+.downloads-running {
+  display: grid;
+  flex: none;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .3rem .7rem;
+  inline-size: min(26rem, 38vw);
+  padding: .7rem 1rem;
+  border: 1px solid var(--ui-line);
+  border-radius: .95rem;
+  background: var(--glass);
+  color: var(--ink);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background .16s ease, border-color .16s ease;
+}
+.downloads-running:hover { background: var(--glass-hi); border-color: var(--ui-line-strong); }
+.downloads-running .aster-icon { inline-size: 1.2rem; block-size: 1.2rem; color: var(--ui-accent); }
+.downloads-running-name { overflow: hidden; font-weight: 640; text-overflow: ellipsis; white-space: nowrap; }
+.downloads-running-value { color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.downloads-running .downloads-bar { grid-column: 1 / -1; }
+
+/* The tab strip: four pages, the shoulders turning them. */
+.downloads-tabs { display: flex; flex: none; align-items: center; gap: .35rem; }
+.downloads-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: .5rem;
+  padding: .5rem .9rem;
+  border: 1px solid transparent;
+  border-radius: .85rem;
+  background: transparent;
+  color: var(--ink-2);
+  font: inherit;
+  font-weight: 620;
+  cursor: pointer;
+  transition: background .16s ease, color .16s ease, border-color .16s ease;
+}
+.downloads-tab .aster-icon { inline-size: 1.1rem; block-size: 1.1rem; }
+.downloads-tab:hover { background: var(--glass); color: var(--ink); }
+.downloads-tab.is-active { border-color: var(--ui-line-strong); background: var(--glass-hi); color: var(--ink); }
+.downloads-tab-count {
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 1.4rem;
+  padding: 0 .35rem;
+  border-radius: 999px;
+  background: var(--ui-surface-3);
+  color: var(--ink-2);
+  font-size: max(11px, .78rem);
+  font-variant-numeric: tabular-nums;
+}
+.downloads-tab.is-active .downloads-tab-count { background: var(--ui-accent); color: var(--ui-on-ink); }
+
+/* The page itself scrolls; its rows scroll with the focus. */
+.downloads-page {
   display: flex;
   flex: 1;
   flex-direction: column;
-  gap: .55rem;
+  gap: .6rem;
   min-block-size: 0;
   padding-inline-end: .45rem;
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+.downloads-list { display: flex; flex-direction: column; gap: .5rem; }
 
+/* The four ways a download starts, as one strip rather than four rows. */
+.downloads-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: .5rem; }
+.downloads-tile {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  padding: .85rem 1rem;
+  border: 1px solid transparent;
+  border-radius: .9rem;
+  background: var(--glass);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 620;
+  text-align: start;
+  cursor: pointer;
+  transition: background .16s ease, border-color .16s ease, box-shadow .16s ease;
+}
+.downloads-tile:hover { background: var(--glass-hi); }
+.downloads-tile.is-focused { border-color: var(--ui-line-strong); box-shadow: var(--ui-focus); }
+.downloads-tile .aster-icon { flex: none; inline-size: 1.3rem; block-size: 1.3rem; color: var(--ink-2); }
+.downloads-tile-label { overflow-wrap: anywhere; }
+
+/* Rows: one line of words, and a bar under them when the thing has a length. */
 .downloads-row {
   display: grid;
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: .3rem 1rem;
   inline-size: 100%;
-  padding: .95rem 1.15rem;
+  padding: .9rem 1.1rem;
   border: 1px solid transparent;
   border-radius: 1rem;
   background: var(--glass);
@@ -34,28 +117,41 @@
 }
 .downloads-row:hover { background: var(--glass-hi); }
 .downloads-row.is-focused { border-color: var(--ui-line-strong); box-shadow: var(--ui-focus); }
-.downloads-row .aster-icon { inline-size: 1.6rem; block-size: 1.6rem; }
+.downloads-row .aster-icon { inline-size: 1.5rem; block-size: 1.5rem; }
 .downloads-account { background: var(--glass-hi); }
 
 .downloads-row-title { font-weight: 640; overflow-wrap: anywhere; }
 .downloads-row-detail { color: var(--ink-2); font-size: max(13px, .95rem); overflow-wrap: anywhere; }
 .downloads-row-detail:empty { display: none; }
 
-/* A download and an install both carry their own bar across the row, under the words. */
+/* A download carries its bar across the row, under the words. */
 .downloads-download .downloads-bar, .downloads-job .downloads-bar { grid-column: 1 / -1; }
 
+.downloads-state {
+  display: inline-block;
+  padding: .08rem .5rem;
+  border-radius: 999px;
+  background: var(--ui-surface-3);
+  color: var(--ink-2);
+  font-size: max(11px, .8rem);
+  font-weight: 620;
+}
+.downloads-state.is-ready { background: color-mix(in oklab, var(--ui-good) 24%, transparent); color: var(--ui-good); }
+
+/* The bars: one that fills, one that only moves when the step cannot count. */
 .downloads-bar {
   block-size: .35rem;
   overflow: hidden;
   border-radius: 999px;
   background: var(--ui-surface-3);
 }
+.downloads-bar.is-tall { block-size: .55rem; }
 .downloads-bar span {
   display: block;
   block-size: 100%;
   border-radius: inherit;
-  background: var(--accent);
-  transition: inline-size .3s ease;
+  background: linear-gradient(90deg, color-mix(in oklab, var(--ui-accent) 70%, var(--ui-surface-3)), var(--ui-accent));
+  transition: width .3s ease;
 }
 /* Unpacking with 7-Zip can't say how far along it is: the bar keeps moving instead of filling. */
 .downloads-bar.is-unknown span { inline-size: 32%; animation: downloads-running 1.15s ease-in-out infinite; }
@@ -63,6 +159,58 @@
   from { transform: translateX(-110%); }
   to { transform: translateX(320%); }
 }
+
+/* An install still running: its own card, with the step it is on and the rate it is going. */
+.downloads-now {
+  display: flex;
+  flex-direction: column;
+  gap: .55rem;
+  inline-size: 100%;
+  padding: .95rem 1.15rem 1rem;
+  border: 1px solid var(--ui-line);
+  border-radius: 1rem;
+  background: linear-gradient(180deg, var(--glass-hi), var(--glass));
+  color: var(--ink);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: border-color .16s ease, box-shadow .16s ease;
+}
+.downloads-now:hover { border-color: var(--ui-line-strong); }
+.downloads-now.is-focused { border-color: var(--ui-line-strong); box-shadow: var(--ui-focus); }
+.downloads-now-head { display: flex; align-items: center; gap: .7rem; }
+.downloads-now-head .aster-icon { flex: none; inline-size: 1.4rem; block-size: 1.4rem; color: var(--ui-accent); }
+.downloads-now-name { flex: 1; font-weight: 660; overflow-wrap: anywhere; }
+.downloads-now-percent { font-size: max(19px, 1.5rem); font-variant-numeric: tabular-nums; font-weight: 680; }
+.downloads-now-detail { color: var(--ink-2); font-size: max(13px, .95rem); font-variant-numeric: tabular-nums; }
+
+.downloads-steps { display: flex; flex-wrap: wrap; gap: 1.1rem; margin: 0; padding: 0; color: var(--ink-3); font-size: max(12px, .85rem); list-style: none; }
+.downloads-step { display: inline-flex; align-items: center; gap: .4rem; }
+.downloads-step-dot { inline-size: .45rem; block-size: .45rem; border-radius: 999px; background: currentColor; opacity: .55; }
+.downloads-step.is-now { color: var(--ink); }
+.downloads-step.is-now .downloads-step-dot { background: var(--ui-accent); opacity: 1; box-shadow: 0 0 0 3px color-mix(in oklab, var(--ui-accent) 26%, transparent); }
+.downloads-step.is-done { color: var(--ink-2); }
+.downloads-step.is-done .downloads-step-dot { background: var(--ui-good); opacity: 1; }
+
+/* Which page of a longer list this is. */
+.downloads-pager { display: flex; align-items: center; justify-content: center; gap: .8rem; padding: .45rem 0 .15rem; color: var(--ink-3); font-size: max(12px, .88rem); }
+.downloads-pager-arrow {
+  display: grid;
+  place-items: center;
+  inline-size: 2rem;
+  block-size: 2rem;
+  border: 1px solid var(--ui-line);
+  border-radius: 999px;
+  background: var(--glass);
+  color: var(--ink);
+  font: inherit;
+  font-size: 1.05rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.downloads-pager-arrow:hover { background: var(--glass-hi); border-color: var(--ui-line-strong); }
+.downloads-pager-arrow[aria-disabled="true"] { opacity: .35; cursor: default; }
+.downloads-pager-text { font-variant-numeric: tabular-nums; }
 
 .downloads-job.is-done .aster-icon { color: var(--ui-good); }
 .downloads-job.is-failed .aster-icon, .downloads-error { color: var(--ui-bad); }
@@ -95,9 +243,22 @@
 }
 .downloads-picker h2 { margin: 0; font-size: max(18px, 1.5rem); }
 .downloads-path { margin: .25rem 0 0; color: var(--ink-3); font-size: max(12px, .9rem); overflow-wrap: anywhere; }
-.downloads-picker .downloads-rows { padding-inline-end: .3rem; }
+.downloads-picker .downloads-rows {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  min-block-size: 0;
+  padding-inline-end: .3rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 
+@media (max-width: 1100px) {
+  .downloads-running { inline-size: min(20rem, 40vw); }
+}
 @media (max-width: 900px) {
+  .downloads-head { flex-direction: column; }
+  .downloads-running { inline-size: 100%; }
   .downloads-row { grid-template-columns: auto minmax(0, 1fr); }
   .downloads-row-detail { grid-column: 2; }
 }
