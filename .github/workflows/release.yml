@@ -115,8 +115,49 @@ jobs:
           "cemu=missing" >> $env:GITHUB_OUTPUT
           "**Built without the Cemu TV-frame package** (work/package-resources/CemuReady-2.6 is not in this checkout): Cemu games start the stock emulator." >> $env:GITHUB_STEP_SUMMARY
 
+      - name: Build the interface
+        # generate_context! reads dist/ while the crate compiles, so it has to exist first.
+        run: npm run build
+
+      - name: Check the Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # cargo's errors are what a failed run has to spell out: the log file itself is not
+          # readable from the run's page, annotations are.
+          & cargo check --manifest-path src-tauri/Cargo.toml --all-targets 2>&1 | Tee-Object -FilePath cargo-check.log
+          $code = $LASTEXITCODE
+          if (!$code) { exit 0 }
+          $lines = @(Get-Content -LiteralPath cargo-check.log)
+          $first = $lines | Select-String -Pattern '^error(\[E\d+\])?:' | Select-Object -First 1
+          if ($first) {
+            $from = $first.LineNumber - 1
+            $block = ($lines[$from..([Math]::Min($lines.Count - 1, $from + 120))] -join "`n")
+            $block = $block.Substring(0, [Math]::Min(7000, $block.Length))
+            Write-Output ("::error::" + ($block -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'))
+          }
+          $lines | Select-String -Pattern '^error(\[E\d+\])?:' | Select-Object -First 10 | ForEach-Object {
+            Write-Output ("::error::" + ($_.Line -replace '%', '%25'))
+          }
+          throw "cargo check failed ($code)."
+
       - name: Build the MSI
-        run: npx tauri build --bundles msi
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & npx tauri build --bundles msi 2>&1 | Tee-Object -FilePath tauri-build.log
+          $code = $LASTEXITCODE
+          if (!$code) { exit 0 }
+          # Whatever stopped it — a compiler error or the bundler — goes out as an annotation.
+          $lines = @(Get-Content -LiteralPath tauri-build.log)
+          $first = $lines | Select-String -Pattern '^error(\[E\d+\])?:|error ' | Select-Object -First 1
+          if ($first) {
+            $from = [Math]::Max(0, $first.LineNumber - 3)
+            $block = ($lines[$from..([Math]::Min($lines.Count - 1, $from + 120))] -join "`n")
+            $block = $block.Substring(0, [Math]::Min(7000, $block.Length))
+            Write-Output ("::error::" + ($block -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'))
+          }
+          throw "tauri build failed ($code)."
 
       - name: Wrap the MSI into Aster-Setup.exe
         shell: pwsh
