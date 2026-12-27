@@ -63,6 +63,13 @@ const entries = [
   ["Install from a link", "Installa da un link", "Installer depuis un lien", "Aus einem Link installieren", "Instalar desde un enlace", "Установить по ссылке"],
   ["Paste the link to a game, or to the page it is on", "Incolla il link a un gioco, o alla pagina che lo ospita", "Collez le lien d'un jeu, ou de la page qui l'héberge", "Füge den Link zu einem Spiel ein, oder zu der Seite, die es anbietet", "Pega el enlace a un juego, o a la página que lo aloja", "Вставьте ссылку на игру или на страницу с ней"],
   ["No file link on that page", "Nessun link a un file in quella pagina", "Aucun lien de fichier sur cette page", "Kein Dateilink auf dieser Seite", "No hay enlaces a archivos en esa página", "На этой странице нет ссылок на файлы"],
+  ["Add a torrent file", "Aggiungi un file torrent", "Ajouter un fichier torrent", "Eine Torrent-Datei hinzufügen", "Añadir un archivo torrent", "Добавить торрент-файл"],
+  ["Choose the file", "Scegli il file", "Choisir le fichier", "Datei wählen", "Elegir el archivo", "Выберите файл"],
+  ["No torrent in this folder", "Nessun torrent in questa cartella", "Aucun torrent dans ce dossier", "Kein Torrent in diesem Ordner", "No hay torrents en esta carpeta", "В этой папке нет торрентов"],
+  ["Delete", "Elimina", "Supprimer", "Löschen", "Eliminar", "Удалить"],
+  ["Delete {name}?", "Eliminare {name}?", "Supprimer {name} ?", "{name} löschen?", "¿Eliminar {name}?", "Удалить {name}?"],
+  ["Aster deletes {folder} and the game leaves your library.", "Aster elimina {folder} e il gioco esce dalla libreria.", "Aster supprime {folder} et le jeu quitte votre bibliothèque.", "Aster löscht {folder}, und das Spiel verlässt deine Bibliothek.", "Aster elimina {folder} y el juego sale de tu biblioteca.", "Aster удалит {folder}, и игра исчезнет из библиотеки."],
+  ["{name} is gone", "{name} è stato eliminato", "{name} a été supprimé", "{name} ist gelöscht", "{name} se ha eliminado", "{name} удалено"],
 ];
 
 export const downloadsStrings: Record<string, Catalog> = Object.fromEntries(

@@ -43,6 +43,18 @@ export const downloadLinks = (url: string): Promise<PageLink[]> =>
 export const downloadInstall = (request: LinkRequest): Promise<InstallJob> =>
   isTauri ? invoke<InstallJob>("download_install", { request }) : mockStart(request.name || "Game", request.folder);
 
+/** A .torrent file from this PC goes to TorBox as it is, the way a magnet link does. */
+export const torboxAddTorrent = (path: string): Promise<TorboxAdded> =>
+  isTauri ? invoke<TorboxAdded>("torbox_add_torrent", { path }) : mockAdd("magnet:?xt=urn:btih:mock");
+
+/** The folder a browser saves torrents in, where the browser starts. */
+export const torrentFolder = (): Promise<string> =>
+  isTauri ? invoke<string>("torrent_folder") : Promise.resolve("");
+
+/** Deletes a game Aster installed: its folder, then its place in the library. */
+export const downloadDelete = (id: string): Promise<void> =>
+  isTauri ? invoke<void>("download_delete", { id }) : Promise.resolve();
+
 export const torboxJobs = () => (isTauri ? invoke<InstallJob[]>("torbox_jobs") : Promise.resolve(mockJobs));
 
 export const torboxCancel = (id: number) => (isTauri ? invoke<boolean>("torbox_cancel", { id }) : Promise.resolve(false));

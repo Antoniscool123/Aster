@@ -13,15 +13,17 @@ import { openGameDetails, rescan, toast, useStore } from "../store";
 import {
   downloadInstall, downloadLinks, entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
   sortEntries, torboxAccount, torboxAdd, torboxConnect, torboxDownloads, torboxForget, torboxInstall,
-  torboxInstallArchive, torboxJobs, torboxRemove, torboxCancel, watchKey, watchTorboxJobs, WATCH_REFRESH_MS,
+  torboxAddTorrent, torboxInstallArchive, torboxJobs, torboxRemove, torboxCancel, torrentFolder, watchKey,
+  watchTorboxJobs, WATCH_REFRESH_MS, downloadDelete,
   type InstallJob, type PageLink, type TorboxAccount, type TorboxEntry, type TorboxKind,
 } from "../torbox";
 import { unwatchDownload, watchDownload, watchedDownloads } from "../torboxWatch";
-import type { Listing, PickEntry } from "../types";
+import type { Game, Listing, PickEntry } from "../types";
 import { size, speedText, timeLeft } from "../util";
 import "./downloads.css";
 
 const ARCHIVE = /\.(zip|7z|rar|r\d\d|\d{3}|tar|gz|tgz|bz2|xz|cab|iso)$/i;
+const TORRENT = /\.torrent$/i;
 
 type Row =
   | { key: string; kind: "account" }
@@ -30,6 +32,8 @@ type Row =
   | { key: string; kind: "add" }
   | { key: string; kind: "archive" }
   | { key: string; kind: "link" }
+  | { key: string; kind: "torrent" }
+  | { key: string; kind: "game"; game: Game }
   | { key: string; kind: "refresh" }
   | { key: string; kind: "entry"; entry: TorboxEntry }
   | { key: string; kind: "job"; job: InstallJob };
@@ -76,11 +80,12 @@ function jobText(job: InstallJob) {
 }
 
 /** Folders to choose where a game goes, or the archive to unpack, from the same browser. */
-function Picker({ mode, start, onFolder, onArchive, onClose }: {
-  mode: "folder" | "archive";
+function Picker({ mode, start, onFolder, onArchive, onTorrent, onClose }: {
+  mode: "folder" | "archive" | "torrent";
   start: string | null;
   onFolder: (folder: string) => void;
   onArchive: (archive: string) => void;
+  onTorrent: (torrent: string) => void;
   onClose: () => void;
 }) {
   const [path, setPath] = useState<string | null>(start);
@@ -91,22 +96,21 @@ function Picker({ mode, start, onFolder, onArchive, onClose }: {
 
   useEffect(() => {
     let live = true;
-    api.listDir(path, false, false, mode === "archive")
+    api.listDir(path, false, false, mode !== "folder")
       .then((next) => { if (live) { setListing(next); setFailed(null); } })
       .catch((error) => { if (live) { setListing(null); setFailed(errorText(error)); } });
     return () => { live = false; };
   }, [path, mode]);
 
   const folders: PickEntry[] = (listing?.entries ?? []).filter((entry) => entry.kind === "dir" || entry.kind === "drive" || entry.kind === "place");
-  const archives: PickEntry[] = mode === "archive"
-    ? (listing?.entries ?? []).filter((entry) => entry.kind === "file" && ARCHIVE.test(entry.name))
-    : [];
+  const files: PickEntry[] = mode === "folder" ? [] : (listing?.entries ?? []).filter((entry) =>
+    entry.kind === "file" && (mode === "archive" ? ARCHIVE.test(entry.name) : TORRENT.test(entry.name)));
   const actions: { key: string; label: string; run: () => void; icon: string }[] = [];
   if (listing?.parent) actions.push({ key: "up", label: t("Up"), run: () => setPath(listing.parent), icon: "up" });
   if (mode === "folder" && listing?.path) {
     actions.push({ key: "here", label: t("Choose this folder"), run: () => onFolder(listing.path!), icon: "check" });
   }
-  const total = actions.length + folders.length + archives.length;
+  const total = actions.length + folders.length + files.length;
   const at = Math.min(index, Math.max(0, total - 1));
   useEffect(() => { rows.current?.querySelector(".is-focused")?.scrollIntoView({ block: "nearest" }); }, [at, listing]);
 
@@ -114,8 +118,10 @@ function Picker({ mode, start, onFolder, onArchive, onClose }: {
     if (position < actions.length) return actions[position].run();
     const folder = folders[position - actions.length];
     if (folder) { setIndex(0); return setPath(folder.path); }
-    const archive = archives[position - actions.length - folders.length];
-    if (archive) onArchive(archive.path);
+    const file = files[position - actions.length - folders.length];
+    if (!file) return;
+    if (mode === "archive") return onArchive(file.path);
+    onTorrent(file.path);
   };
 
   useInput((action) => {
@@ -125,10 +131,10 @@ function Picker({ mode, start, onFolder, onArchive, onClose }: {
     if (action === "a" && total > 0) return activate(at);
     return "silent";
   }, Layer.modal);
-  useHints([["a", mode === "archive" ? t("Choose the archive") : t("Select")], ["b", t("Cancel")]], Layer.modal);
+  useHints([["a", mode === "folder" ? t("Select") : t("Choose the file")], ["b", t("Cancel")]], Layer.modal);
 
   return <div className="downloads-backdrop">
-    <div className="downloads-picker" role="dialog" aria-label={mode === "archive" ? t("Choose the archive") : t("Choose where the game goes")}>
+    <div className="downloads-picker" role="dialog" aria-label={mode === "folder" ? t("Choose where the game goes") : t("Choose the file")}>
       <header>
         <h2>{mode === "archive" ? t("Choose the archive") : t("Choose where the game goes")}</h2>
         <p className="downloads-path">{listing?.path ?? t("This PC")}</p>
@@ -150,16 +156,16 @@ function Picker({ mode, start, onFolder, onArchive, onClose }: {
             <span className="downloads-row-title">{entry.name}</span>
           </button>;
         })}
-        {archives.map((entry, offset) => {
+        {files.map((entry, offset) => {
           const position = actions.length + folders.length + offset;
           return <button key={entry.path} type="button" className={`downloads-row${position === at ? " is-focused" : ""}`}
-            onClick={() => { setIndex(position); onArchive(entry.path); }}>
+            onClick={() => { setIndex(position); if (mode === "archive") onArchive(entry.path); else onTorrent(entry.path); }}>
             <AsterIcon name="archive" />
             <span className="downloads-row-title">{entry.name}</span>
             {entry.size ? <span className="downloads-row-detail">{size(entry.size)}</span> : null}
           </button>;
         })}
-        {listing && total === 0 && <p className="downloads-empty">{mode === "archive" ? t("No archive in this folder") : t("No folder here")}</p>}
+        {listing && total === 0 && <p className="downloads-empty">{mode === "archive" ? t("No archive in this folder") : mode === "torrent" ? t("No torrent in this folder") : t("No folder here")}</p>}
       </div>
     </div>
   </div>;
@@ -216,8 +222,10 @@ export function Downloads({ active }: { active: boolean }) {
   const [typing, setTyping] = useState(false);
   const [linkTyping, setLinkTyping] = useState(false);
   const [linkPage, setLinkPage] = useState<{ page: string; links: PageLink[] } | null>(null);
-  const [picker, setPicker] = useState<{ mode: "folder" | "archive"; pending?: TorboxEntry; pendingLink?: PageLink } | null>(null);
-  const [confirming, setConfirming] = useState<{ kind: "remove"; entry: TorboxEntry } | { kind: "forget" } | null>(null);
+  const [picker, setPicker] = useState<{ mode: "folder" | "archive" | "torrent"; pending?: TorboxEntry; pendingLink?: PageLink } | null>(null);
+  const [confirming, setConfirming] = useState<{ kind: "remove"; entry: TorboxEntry } | { kind: "forget" } | { kind: "delete"; game: Game } | null>(null);
+  const games = useStore((state) => state.games);
+  const [torrents, setTorrents] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
   const autoInstall = useStore((state) => state.settings?.aster?.autoInstallDownloads === true);
   /** The downloads that finish into the library on their own, and the presses that started them. */
@@ -233,6 +241,21 @@ export function Downloads({ active }: { active: boolean }) {
   const installRef = useRef<(entry: TorboxEntry, folder: string, key: string) => Promise<void>>(async () => {});
 
   useEffect(() => { setDestination(savedFolder); }, [savedFolder]);
+
+  // Where a browser puts the torrents it downloads: the browser opens there.
+  useEffect(() => {
+    let live = true;
+    torrentFolder().then((folder) => { if (live) setTorrents(folder || null); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
+
+  /** The games Aster installed into this folder: the ones it can delete again. */
+  const installed = useMemo(() => {
+    const root = destination.replace(/[\\/]+$/, "").toLowerCase();
+    if (!root) return [];
+    return games.filter((game) => game.source === "custom" && !!game.installDir
+      && game.installDir.toLowerCase().startsWith(`${root}\\`));
+  }, [games, destination]);
 
   // The account, once, and the installs that were already running.
   useEffect(() => {
@@ -305,15 +328,22 @@ export function Downloads({ active }: { active: boolean }) {
         { key: "destination", kind: "destination" },
         { key: "auto", kind: "auto" },
         { key: "add", kind: "add" },
+        { key: "torrent", kind: "torrent" },
         { key: "archive", kind: "archive" },
         { key: "link", kind: "link" },
         { key: "refresh", kind: "refresh" },
       );
       for (const entry of entries ?? []) list.push({ key: `entry:${entry.kind}:${entry.id}`, kind: "entry", entry });
-      for (const job of jobs) list.push({ key: `job:${job.id}`, kind: "job", job });
+      // A finished install gives way to the game itself, which is the row that can delete it.
+      const ready = new Set(installed.map((game) => game.name));
+      for (const job of jobs) {
+        if (job.phase === "done" && job.game && ready.has(job.game)) continue;
+        list.push({ key: `job:${job.id}`, kind: "job", job });
+      }
+      for (const game of installed) list.push({ key: `game:${game.id}`, kind: "game", game });
     }
     return list;
-  }, [account?.linked, entries, jobs]);
+  }, [account?.linked, entries, jobs, installed]);
 
   const at = Math.min(index, Math.max(0, rows.length - 1));
   useEffect(() => { list.current?.querySelector(".is-focused")?.scrollIntoView({ block: "nearest" }); }, [at, rows.length]);
@@ -396,6 +426,18 @@ export function Downloads({ active }: { active: boolean }) {
     submitPageUrl(text);
   };
 
+  /** A .torrent from this PC goes to TorBox; the picker starts where a browser saves them. */
+  const addTorrent = (path: string) => {
+    setPicker(null);
+    torboxAddTorrent(path)
+      .then((added) => {
+        toast(added.cached === true ? t("TorBox already had this one — it is ready now") : t("Added to TorBox"), "good");
+        if (autoInstall && added.id) settle(watchDownload("torrent", added.id));
+        refresh();
+      })
+      .catch((error) => toast(errorText(error), "warn"));
+  };
+
   const refresh = () => {
     torboxDownloads()
       .then((found) => { setEntries(sortEntries(found)); setQueueError(null); })
@@ -421,6 +463,11 @@ export function Downloads({ active }: { active: boolean }) {
     if (row.kind === "add") return setTyping(true);
     if (row.kind === "archive") return setPicker({ mode: "archive" });
     if (row.kind === "link") return setLinkTyping(true);
+    if (row.kind === "torrent") return setPicker({ mode: "torrent" });
+    if (row.kind === "game") {
+      const found = useStore.getState().games.find((game) => game.id === row.game.id);
+      if (found) openGameDetails(found);
+    }
     if (row.kind === "refresh") return refresh();
     if (row.kind === "entry") {
       if (!row.entry.ready) return toast(t("TorBox is still getting this one"), "info");
@@ -447,12 +494,14 @@ export function Downloads({ active }: { active: boolean }) {
     if (action === "x" && rows[at]?.kind === "link") return void pastePage();
     if (action === "x" && rows[at]?.kind === "entry") return setConfirming({ kind: "remove", entry: (rows[at] as { entry: TorboxEntry }).entry });
     if (action === "x" && rows[at]?.kind === "job") return activate(rows[at]!);
+    if (action === "x" && rows[at]?.kind === "game") return setConfirming({ kind: "delete", game: (rows[at] as { game: Game }).game });
     if (action === "y") return refresh();
     return false;
   }, Layer.view, active && !busy);
   const hints: Hint[] = [["a", t("Select")]];
   if (rows[at]?.kind === "add" || rows[at]?.kind === "link") hints.push(["x", t("Paste from clipboard")]);
   if (rows[at]?.kind === "entry") hints.push(["x", t("Remove")]);
+  if (rows[at]?.kind === "game") hints.push(["x", t("Delete")]);
   if (linked) hints.push(["y", t("Refresh")]);
   useHints(hints, Layer.view, active && !busy);
 
@@ -506,14 +555,15 @@ export function Downloads({ active }: { active: boolean }) {
             <span className="downloads-row-detail">{autoInstall ? t("On") : t("Off")}{autoInstall && watching > 0 ? ` · ${watching}` : ""}</span>
           </button>;
         }
-        if (row.kind === "add" || row.kind === "archive" || row.kind === "link" || row.kind === "refresh") {
+        if (row.kind === "add" || row.kind === "torrent" || row.kind === "archive" || row.kind === "link" || row.kind === "refresh") {
           const label = row.kind === "add" ? t("Add a download")
-            : row.kind === "archive" ? t("Install an archive from this PC")
-              : row.kind === "link" ? t("Install from a link")
-                : t("Refresh");
+            : row.kind === "torrent" ? t("Add a torrent file")
+              : row.kind === "archive" ? t("Install an archive from this PC")
+                : row.kind === "link" ? t("Install from a link")
+                  : t("Refresh");
           return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
             onClick={() => { setIndex(position); activate(row); }}>
-            <AsterIcon name={row.kind === "add" ? "addGame" : row.kind === "archive" ? "archive" : row.kind === "link" ? "link" : "libraryRefresh"} />
+            <AsterIcon name={row.kind === "add" ? "addGame" : row.kind === "torrent" ? "download" : row.kind === "archive" ? "archive" : row.kind === "link" ? "link" : "libraryRefresh"} />
             <span className="downloads-row-title">{label}</span>
           </button>;
         }
@@ -525,6 +575,14 @@ export function Downloads({ active }: { active: boolean }) {
             <span className="downloads-row-title">{entry.name}</span>
             <span className="downloads-row-detail">{entryState(entry)} · {entryDetail(entry)}</span>
             <Bar value={entryProgress(entry)} />
+          </button>;
+        }
+        if (row.kind === "game") {
+          return <button key={row.key} type="button" className={`downloads-row downloads-installed${focused ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); activate(row); }}>
+            <AsterIcon name="folder" />
+            <span className="downloads-row-title">{row.game.name}</span>
+            <span className="downloads-row-detail">{row.game.installDir}</span>
           </button>;
         }
         const job = row.job;
@@ -560,7 +618,8 @@ export function Downloads({ active }: { active: boolean }) {
 
     {linkPage && <LinkPanel page={linkPage.page} links={linkPage.links} onPick={installLink} onClose={() => setLinkPage(null)} />}
 
-    {picker && <Picker mode={picker.mode} start={picker.mode === "folder" ? destination || null : null}
+    {picker && <Picker mode={picker.mode}
+      start={picker.mode === "folder" ? destination || null : picker.mode === "torrent" ? torrents : null}
       onClose={() => setPicker(null)}
       onFolder={(folder) => {
         remember(folder);
@@ -570,6 +629,7 @@ export function Downloads({ active }: { active: boolean }) {
         if (pending) install(pending, folder);
         if (link) installLink(link, folder);
       }}
+      onTorrent={addTorrent}
       onArchive={(archive) => {
         const name = folderName(archive.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "") || t("Game");
         const folder = destination;
@@ -588,6 +648,18 @@ export function Downloads({ active }: { active: boolean }) {
         setConfirming(null);
         torboxForget()
           .then(() => { setAccount({ linked: false, email: "", plan: "" }); setEntries(null); toast(t("TorBox is disconnected")); })
+          .catch((error) => toast(errorText(error), "warn"));
+      }} />}
+
+    {confirming?.kind === "delete" && <ActionConfirmation title={t("Delete {name}?", { name: confirming.game.name })}
+      description={t("Aster deletes {folder} and the game leaves your library.", { folder: confirming.game.installDir ?? "" })}
+      confirmLabel={t("Delete")} icon="trash" danger showCancel priority={Layer.modal + 1}
+      close={() => setConfirming(null)}
+      confirm={() => {
+        const game = confirming.game;
+        setConfirming(null);
+        downloadDelete(game.id)
+          .then(() => { toast(t("{name} is gone", { name: game.name })); void rescan(true); })
           .catch((error) => toast(errorText(error), "warn"));
       }} />}
 

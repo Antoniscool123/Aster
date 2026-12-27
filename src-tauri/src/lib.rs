@@ -4432,6 +4432,9 @@ pub fn run() {
             torbox::torbox_cancel,
             torbox::download_links,
             torbox::download_install,
+            torbox::download_delete,
+            torbox::torbox_add_torrent,
+            torbox::torrent_folder,
         ]))
         .on_window_event(|window, event| {
             #[cfg(windows)]

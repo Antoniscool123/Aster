@@ -542,6 +542,82 @@ pub async fn torbox_add(app: AppHandle, kind: String, source: String, name: Opti
     Ok(added)
 }
 
+/// A form body of fields and one file, written out by hand: TorBox reads multipart, and this is
+/// the only upload Aster makes.
+fn multipart(boundary: &str, fields: &[(&str, String)], file: Option<(&str, &[u8])>) -> Vec<u8> {
+    let mut body: Vec<u8> = Vec::new();
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes(),
+        );
+    }
+    if let Some((name, bytes)) = file {
+        let name = name.replace(['"', '\r', '\n'], "_");
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\nContent-Type: application/x-bittorrent\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    body
+}
+
+/// A torrent file from this PC goes up to TorBox as it is, the same way a magnet link does.
+#[tauri::command]
+pub async fn torbox_add_torrent(app: AppHandle, path: String) -> Result<Added, String> {
+    let key = saved_key(&app);
+    if key.is_empty() {
+        return Err(NO_KEY.into());
+    }
+    let file = PathBuf::from(path.trim());
+    let is_torrent = file.extension().is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("torrent"));
+    if !is_torrent || !file.is_file() {
+        return Err("Choose a .torrent file".into());
+    }
+    let bytes = fs::read(&file).map_err(|_| "That torrent cannot be read".to_owned())?;
+    if bytes.len() > 20 << 20 {
+        return Err("That torrent is too large".into());
+    }
+    // A torrent is a bencoded dictionary, so it starts with a 'd'.
+    if !bytes.starts_with(b"d") {
+        return Err("That file is not a torrent".into());
+    }
+    let name = file.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    let boundary = format!("aster{:x}", crate::model::now());
+    let body = multipart(
+        &boundary,
+        &[("allow_zip", "true".to_owned()), ("seed", "false".to_owned())],
+        Some((&name, &bytes)),
+    );
+    let http = http()?;
+    let response = http
+        .post(format!("{API}/{}", Kind::Torrent.create()))
+        .bearer_auth(&key)
+        .header(reqwest::header::CONTENT_TYPE, format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .map_err(|_| UNREACHABLE.to_owned())?;
+    let status = response.status();
+    let payload = response.bytes().await.map_err(|_| UNREACHABLE.to_owned())?;
+    let data = envelope(&payload, status)?;
+    let mut added = added_of(&data, String::new());
+    added.cached = cached(&http, &key, &added.hash).await;
+    Ok(added)
+}
+
+/// The folder Windows keeps its downloads in: where a browser saves the torrents it fetches.
+#[tauri::command]
+pub fn torrent_folder() -> String {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|home| home.join("Downloads"))
+        .filter(|folder| folder.is_dir())
+        .map(|folder| folder.display().to_string())
+        .unwrap_or_default()
+}
+
 /// Removes a download from the TorBox account, files included.
 #[tauri::command]
 pub async fn torbox_remove(app: AppHandle, kind: String, id: u64) -> Result<(), String> {
@@ -781,7 +857,7 @@ fn installable_link(url: &reqwest::Url) -> bool {
     }
     Path::new(url.path())
         .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+        .is_some_and(|extension| extension.to_string_lossy().eq_ignore_ascii_case("exe"))
 }
 
 /// The links worth offering on a page: the files Aster can unpack or place, resolved against it.
@@ -844,6 +920,59 @@ pub async fn download_install(app: AppHandle, request: LinkRequest) -> Result<Jo
     let wanted = request.name.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or(stem);
     let name = folder_name(wanted)?;
     start(app, name, folder, Source::Url(url.to_string()))
+}
+
+/// Folders Aster will not delete, whatever a game in the library points at: Windows' own, and the
+/// ones the player keeps their things in.
+fn protected_folders() -> Vec<PathBuf> {
+    let variable = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let mut guarded: Vec<PathBuf> = ["SystemRoot", "ProgramFiles", "ProgramFiles(x86)", "ProgramData"]
+        .iter()
+        .filter_map(|name| variable(name))
+        .collect();
+    if let Some(home) = variable("USERPROFILE") {
+        for folder in ["Desktop", "Documents", "Downloads", "Music", "Pictures", "Videos", "OneDrive"] {
+            guarded.push(home.join(folder));
+        }
+    }
+    guarded
+}
+
+/// The folder of a game Aster installed, checked before anything is deleted: never a drive, never
+/// one Windows or the player put there.
+fn deletable_folder(folder: &Path) -> Result<PathBuf, String> {
+    let folder = fs::canonicalize(folder).map_err(|_| "That folder cannot be found".to_owned())?;
+    if folder.components().count() < 4 {
+        return Err("Aster does not delete a folder that close to the drive".into());
+    }
+    for guarded in protected_folders() {
+        let guarded = fs::canonicalize(&guarded).unwrap_or(guarded);
+        // The folder itself, one holding it, or one inside it: deleting any of them takes what is
+        // not the game's.
+        if folder == guarded || guarded.starts_with(&folder) || folder.starts_with(&guarded) {
+            return Err("Aster does not delete that folder".into());
+        }
+    }
+    if !folder.is_dir() {
+        return Err("That folder is gone already".into());
+    }
+    Ok(folder)
+}
+
+/// Deletes a game Aster installed: its folder, then its place in the library.
+#[tauri::command]
+pub async fn download_delete(app: AppHandle, id: String) -> Result<(), String> {
+    if !id.starts_with("custom:") {
+        return Err("Aster only deletes games it added itself".into());
+    }
+    let folder = {
+        let state = app.state::<AppState>();
+        crate::find_game(&state, &id).and_then(|game| game.install_dir).ok_or_else(|| "That game has no folder to delete".to_owned())?
+    };
+    let folder = deletable_folder(Path::new(&folder))?;
+    fs::remove_dir_all(&folder).map_err(|_| "Aster cannot delete that folder".to_owned())?;
+    crate::remove_custom_game(app, id).await?;
+    Ok(())
 }
 
 /// A folder that exists and can be written to: created if it isn't there yet.
@@ -1562,5 +1691,30 @@ mod tests {
         assert!(web_link("not a link").is_err());
         assert_eq!(link_text("/files/Other%20Game.zip"), "/files/Other Game.zip");
         assert_eq!(link_text("100%.zip"), "100%.zip");
+    }
+
+    #[test]
+    fn a_torrent_goes_up_as_a_multipart_body() {
+        let body = multipart("aster1", &[("seed", "false".to_owned())], Some(("game.torrent", b"d4:infod")));
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.starts_with("--aster1\r\n"));
+        assert!(text.contains("name=\"seed\"\r\n\r\nfalse\r\n"));
+        assert!(text.contains("filename=\"game.torrent\""));
+        assert!(text.contains("d4:infod"));
+        assert!(text.ends_with("--aster1--\r\n"));
+        // A name with a quote in it cannot break the header it sits in.
+        let quoted = multipart("b", &[], Some(("a\"b.torrent", b"d")));
+        assert!(String::from_utf8_lossy(&quoted).contains("filename=\"a_b.torrent\""));
+    }
+
+    #[test]
+    fn a_game_folder_can_be_deleted_and_the_system_folders_cannot() {
+        let temp = std::env::temp_dir().join(format!("aster-delete-{:x}", crate::model::now())).join("Game");
+        fs::create_dir_all(&temp).unwrap();
+        assert!(deletable_folder(&temp).is_ok());
+        let _ = fs::remove_dir_all(temp.parent().unwrap());
+        assert!(deletable_folder(Path::new("C:\\")).is_err());
+        assert!(deletable_folder(Path::new("C:\\Windows\\System32")).is_err());
+        assert!(deletable_folder(Path::new("C:\\Program Files\\Steam\\steamapps")).is_err());
     }
 }
