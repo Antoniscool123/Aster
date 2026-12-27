@@ -146,7 +146,7 @@ fn hand_off(app: AppHandle, url: Url) {
 }
 
 fn panel(app: &AppHandle, url: Url, place: Rect) -> Result<Webview, String> {
-    let window = app.get_window(MAIN).ok_or_else(|| FAILED.into())?;
+    let window = app.get_window(MAIN).ok_or_else(|| FAILED.to_owned())?;
     let opened = app.clone();
     let popup = app.clone();
     let press = app.clone();
