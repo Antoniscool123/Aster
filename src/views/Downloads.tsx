@@ -74,7 +74,12 @@ function jobText(job: InstallJob) {
     case "extract": return t("Unpacking the archive");
     case "import": return t("Adding the game to your library");
     case "done": return t("Added to your library");
-    case "failed": return job.message ?? t("The install failed");
+    // The reason comes from the installing side, sometimes with a folder after it: the sentence is
+    // translated, the folder stays as it is on the disk.
+    case "failed": {
+      const [reason, ...rest] = (job.message ?? "The install failed").split(" — ");
+      return rest.length ? `${t(reason)} — ${rest.join(" — ")}` : t(reason);
+    }
     case "cancelled": return t("The install was cancelled");
   }
 }

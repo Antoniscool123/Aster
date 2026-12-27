@@ -54,6 +54,7 @@ const UNREADABLE: &str = "The archive could not be opened";
 const NO_SPACE: &str = "Not enough free space for this game";
 const NO_PROGRAM: &str = "No program to launch was found in the archive";
 const NO_UNPACKER: &str = "Aster has no way to unpack this archive. Install 7-Zip and try again";
+const EMPTY_ARCHIVE: &str = "The archive came out empty: there is nothing to install. Try again";
 
 static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
@@ -208,7 +209,18 @@ fn http() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(concat!("Aster/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
+        // The API answers in kilobytes: a minute is the whole answer.
         .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| UNREACHABLE.to_owned())
+}
+
+/// Downloads get their own client: a game is gigabytes and an hour on a slow line, so there is no
+/// whole-request limit here at all — only the connect timeout, and the stall limit `fetch` keeps.
+fn http_download() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(concat!("Aster/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
         .build()
         .map_err(|_| UNREACHABLE.to_owned())
 }
@@ -1032,15 +1044,14 @@ async fn run(app: AppHandle, id: u64, name: String, folder: PathBuf, source: Sou
             change(&app, id, Some(PHASE_DOWNLOAD), Some(0), Some(0));
             let url = download_link(&http, &key, kind, item, file_id).await?;
             let target = staging.join(format!("{id:04}-{}", file_name(&url, &name)));
-            let received = fetch(&app, id, &http, &url, &target, &cancel).await?;
+            let received = fetch(&app, id, &url, &target, &cancel).await?;
             change(&app, id, Some(PHASE_DOWNLOAD), Some(received), Some(received));
             (target, true)
         }
         Source::Url(url) => {
             change(&app, id, Some(PHASE_DOWNLOAD), Some(0), Some(0));
-            let http = http()?;
             let target = staging.join(format!("{id:04}-{}", file_name(&url, &name)));
-            let received = fetch(&app, id, &http, &url, &target, &cancel).await?;
+            let received = fetch(&app, id, &url, &target, &cancel).await?;
             change(&app, id, Some(PHASE_DOWNLOAD), Some(received), Some(received));
             (target, true)
         }
@@ -1052,12 +1063,12 @@ async fn run(app: AppHandle, id: u64, name: String, folder: PathBuf, source: Sou
         }
         // The game is unpacked beside the others in the destination first: a failed extraction never
         // leaves half a game where the library would point.
-        let final_folder = free_folder(&folder, &name);
+        let final_folder = free_folder(&folder, &game_folder(&name));
         let work = folder.join(format!(".aster-download-{id}"));
         change(&app, id, Some(PHASE_EXTRACT), Some(0), Some(0));
         let _ = fs::remove_dir_all(&work);
         fs::create_dir_all(&work).map_err(|_| "That folder cannot be written to")?;
-        let unpacked = match archive_kind(&archive) {
+        let unpacked = match archive_kind_of(&archive) {
             Some(kind) => unpack(&archive, &work, kind, &cancel),
             // Not an archive: a single program, or a file that needs no unpacking at all.
             None => place(&archive, &work, &cancel),
@@ -1065,6 +1076,11 @@ async fn run(app: AppHandle, id: u64, name: String, folder: PathBuf, source: Sou
         if let Err(error) = unpacked {
             let _ = fs::remove_dir_all(&work);
             return Err(error);
+        }
+        // An extractor that wrote nothing has installed nothing, whatever it exited with.
+        if fs::read_dir(&work).map(|mut entries| entries.next().is_none()).unwrap_or(true) {
+            let _ = fs::remove_dir_all(&work);
+            return Err(EMPTY_ARCHIVE.into());
         }
         // One folder inside the unpacked one is the game itself, as most archives come.
         let root = single_folder(&work).unwrap_or_else(|| work.clone());
@@ -1100,6 +1116,17 @@ async fn run(app: AppHandle, id: u64, name: String, folder: PathBuf, source: Sou
         let _ = fs::remove_file(&archive);
     }
     outcome
+}
+
+/// The folder a download takes: its own name without the archive's extension, which is no part of
+/// the game ("Megabonk.rar" installs "Megabonk").
+fn game_folder(name: &str) -> String {
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.trim().is_empty() && archive_kind(Path::new(name)).is_some() => stem,
+        _ => name,
+    };
+    let trimmed = stem.trim().trim_end_matches('.').trim();
+    if trimmed.is_empty() { name.trim().to_owned() } else { trimmed.to_owned() }
 }
 
 /// A name that is free in the destination: "Game", then "Game (2)".
@@ -1143,51 +1170,90 @@ fn file_name(url: &str, fallback: &str) -> String {
     }
 }
 
-async fn fetch(
-    app: &AppHandle,
-    id: u64,
-    http: &reqwest::Client,
-    url: &str,
-    target: &Path,
-    cancel: &AtomicBool,
-) -> Result<u64, String> {
+/// A download that arrived in pieces is picked up where it stopped; this is how long it may sit
+/// without a byte before that happens, and how many times it is tried at all.
+const STALL: Duration = Duration::from_secs(60);
+const ATTEMPTS: u32 = 4;
+
+async fn fetch(app: &AppHandle, id: u64, url: &str, target: &Path, cancel: &AtomicBool) -> Result<u64, String> {
     use futures::StreamExt;
-    let response = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|error| if error.is_connect() || error.is_timeout() { UNREACHABLE.to_owned() } else { INTERRUPTED.to_owned() })?;
-    if !response.status().is_success() {
-        return Err(format!("TorBox didn't open the file ({})", response.status().as_u16()));
-    }
+    let http = http_download()?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|_| "Aster cannot write to its own folder")?;
     }
-    let total = response.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(target).await.map_err(|_| "Aster cannot write to its own folder")?;
     let mut received = 0u64;
-    let mut announced = Instant::now();
-    change(app, id, Some(PHASE_DOWNLOAD), Some(0), Some(total));
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Acquire) {
-            drop(file);
-            let _ = fs::remove_file(target);
-            return Err(CANCELLED.into());
+    let mut total = 0u64;
+    for attempt in 1..=ATTEMPTS {
+        let mut request = http.get(url);
+        // The rest of what is already here, if the server can hand out the rest.
+        if received > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={received}-"));
         }
-        let chunk = chunk.map_err(|_| INTERRUPTED.to_owned())?;
-        file.write_all(&chunk).await.map_err(|_| "Aster cannot write to its own folder")?;
-        received += chunk.len() as u64;
-        if announced.elapsed() >= Duration::from_millis(250) {
-            change(app, id, Some(PHASE_DOWNLOAD), Some(received), Some(total));
-            announced = Instant::now();
+        let response = match request.send().await {
+            Ok(response) => response,
+            // Nothing had arrived and the host will not answer: that is the host, not the download.
+            Err(error) if received == 0 && error.is_connect() => return Err(UNREACHABLE.to_owned()),
+            Err(_) if attempt == ATTEMPTS => return Err(INTERRUPTED.to_owned()),
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+                continue;
+            }
+        };
+        let status = response.status();
+        // Everything is already here.
+        if status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && received > 0 {
+            return Ok(received);
+        }
+        if !status.is_success() {
+            return Err(format!("TorBox didn't open the file ({})", status.as_u16()));
+        }
+        // A server that ignores the range starts the file over.
+        let resumed = received > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT;
+        if received > 0 && !resumed {
+            received = 0;
+        }
+        total = received + response.content_length().unwrap_or(0);
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(resumed)
+            .truncate(!resumed)
+            .open(target)
+            .await
+            .map_err(|_| "Aster cannot write to its own folder")?;
+        change(app, id, Some(PHASE_DOWNLOAD), Some(received), Some(total));
+        let mut stream = response.bytes_stream();
+        let mut announced = Instant::now();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                drop(file);
+                let _ = fs::remove_file(target);
+                return Err(CANCELLED.into());
+            }
+            // A line that stops answering is a stall, not the end of the file: the same path as a
+            // stream that errors, since what arrived is kept either way.
+            match tokio::time::timeout(STALL, stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    file.write_all(&chunk).await.map_err(|_| "Aster cannot write to its own folder")?;
+                    received += chunk.len() as u64;
+                    if announced.elapsed() >= Duration::from_millis(250) {
+                        change(app, id, Some(PHASE_DOWNLOAD), Some(received), Some(total));
+                        announced = Instant::now();
+                    }
+                }
+                _ => break,
+            }
+        }
+        file.flush().await.map_err(|_| "Aster cannot write to its own folder")?;
+        drop(file);
+        if total == 0 || received >= total {
+            return Ok(received);
+        }
+        if attempt < ATTEMPTS {
+            tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
         }
     }
-    file.flush().await.map_err(|_| "Aster cannot write to its own folder")?;
-    if total > 0 && received != total {
-        return Err(INTERRUPTED.into());
-    }
-    Ok(received)
+    Err(INTERRUPTED.into())
 }
 
 // ---------------------------------------------------------------- unpacking
@@ -1214,6 +1280,54 @@ fn archive_kind(path: &Path) -> Option<Archive> {
     // A split archive (.zip.001, .7z.001, part1.rar) is 7-Zip's to join.
     let split = name.contains(".part") || name.ends_with(".zip.001") || name.ends_with(".7z.001");
     (archive || split).then_some(Archive::Other)
+}
+
+/// What a file is, from its first bytes: a link from a download service carries a token instead of
+/// a name, and the file behind it is the archive all the same.
+fn sniff(path: &Path) -> Option<&'static str> {
+    let mut head = [0u8; 8];
+    let mut file = fs::File::open(path).ok()?;
+    let read = file.read(&mut head).ok()?;
+    let head = &head[..read];
+    let starts = |bytes: &[u8]| head.starts_with(bytes);
+    if starts(b"MZ") {
+        return Some("exe");
+    }
+    if starts(b"Rar!\x1a\x07") {
+        return Some("rar");
+    }
+    if starts(b"7z\xbc\xaf\x27\x1c") {
+        return Some("7z");
+    }
+    if starts(b"PK\x03\x04") || starts(b"PK\x05\x06") || starts(b"PK\x07\x08") {
+        return Some("zip");
+    }
+    if starts(b"\x1f\x8b") {
+        return Some("gz");
+    }
+    if starts(b"BZh") {
+        return Some("bz2");
+    }
+    if starts(b"\xfd7zXZ") {
+        return Some("xz");
+    }
+    if starts(b"MSCF") {
+        return Some("cab");
+    }
+    None
+}
+
+/// The kind the name gives, and where the name says nothing, the kind the bytes give.
+fn archive_kind_of(path: &Path) -> Option<Archive> {
+    if let Some(kind) = archive_kind(path) {
+        return Some(kind);
+    }
+    match sniff(path)? {
+        "exe" => None,
+        "zip" => Some(Archive::Zip),
+        "7z" => Some(Archive::SevenZip),
+        _ => Some(Archive::Other),
+    }
 }
 
 /// Only plain names: no drive, no `..`, no stream or device. Aster writes these files itself.
@@ -1579,6 +1693,41 @@ mod tests {
         assert!(folder_name("CON").is_err());
         assert!(folder_name("   ").is_err());
         assert!(folder_name(&"x".repeat(200)).is_err());
+    }
+
+    #[test]
+    fn a_folder_drops_the_archive_extension() {
+        assert_eq!(game_folder("Megabonk-SteamRIP.com.rar"), "Megabonk-SteamRIP.com");
+        assert_eq!(game_folder("game.zip"), "game");
+        assert_eq!(game_folder("Hollow Knight"), "Hollow Knight");
+        assert_eq!(game_folder("Game.v1.2"), "Game.v1.2");
+        assert_eq!(game_folder(" .rar"), ".rar");
+    }
+
+    #[test]
+    fn a_file_says_what_it_is_without_its_name() {
+        let folder = std::env::temp_dir().join(format!("aster-sniff-{}", std::process::id()));
+        let _ = fs::create_dir_all(&folder);
+        let rar = folder.join("token");
+        fs::write(&rar, b"Rar!\x1a\x07\x01\x00").unwrap();
+        assert_eq!(sniff(&rar), Some("rar"));
+        assert_eq!(archive_kind_of(&rar), Some(Archive::Other));
+        let seven = folder.join("dld");
+        fs::write(&seven, b"7z\xbc\xaf\x27\x1c").unwrap();
+        assert_eq!(archive_kind_of(&seven), Some(Archive::SevenZip));
+        let zip = folder.join("download");
+        fs::write(&zip, b"PK\x03\x04").unwrap();
+        assert_eq!(archive_kind_of(&zip), Some(Archive::Zip));
+        // A program is not an archive: it goes into its folder as it is.
+        let exe = folder.join("setup-link");
+        fs::write(&exe, b"MZ\x90\x00").unwrap();
+        assert_eq!(sniff(&exe), Some("exe"));
+        assert_eq!(archive_kind_of(&exe), None);
+        // The name wins where it says something, whatever the bytes look like.
+        let named = folder.join("game.rar");
+        fs::write(&named, b"MZ\x90\x00").unwrap();
+        assert_eq!(archive_kind_of(&named), Some(Archive::Other));
+        let _ = fs::remove_dir_all(&folder);
     }
 
     #[test]
