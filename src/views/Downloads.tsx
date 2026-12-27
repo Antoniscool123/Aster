@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import { motion } from "motion/react";
 import { api } from "../api";
 import { patchAster } from "../aster";
 import { ActionConfirmation } from "../components/ActionConfirmation";
@@ -9,6 +10,7 @@ import { KeyFlow } from "../components/KeyFlow";
 import { TextPrompt } from "../components/TextPrompt";
 import { errorText, t } from "../i18n";
 import { Layer, useInput } from "../input";
+import { ease, spring } from "../motion";
 import { openGameDetails, rescan, toast, useStore } from "../store";
 import {
   downloadInstall, downloadLinks, entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
@@ -63,9 +65,9 @@ function percentText(value: number) {
 
 /** A bar that fills, or one that only moves when the step can't say how far along it is. */
 function Bar({ value, tall }: { value: number | null; tall?: boolean }) {
-  return <div className={`downloads-bar${tall ? " is-tall" : ""}${value === null ? " is-unknown" : ""}`} aria-hidden="true">
+  return <span className={`downloads-bar${tall ? " is-tall" : ""}${value === null ? " is-unknown" : ""}`} aria-hidden="true">
     <span style={value === null ? undefined : { width: `${Math.round(value * 100)}%` }} />
-  </div>;
+  </span>;
 }
 
 /** The three steps every install takes, whichever one it is on. */
@@ -89,11 +91,22 @@ function Steps({ phase }: { phase: InstallJob["phase"] }) {
   </span>;
 }
 
-/** One press and a page of the list turns; the arrows say which page this is. */
+/** Nothing here yet: a soft mark and one line, not a bare sentence at the top of an empty page. */
+function Nothing({ icon, label }: { icon: string; label: string }) {
+  return <div className="downloads-nothing">
+    <span className="downloads-nothing-icon"><AsterIcon name={icon} /></span>
+    <p>{label}</p>
+  </div>;
+}
+
+/** One press and a page of the list turns; the dots say how many there are. */
 function Pager({ at, pages, onTurn }: { at: number; pages: number; onTurn: (step: number) => void }) {
   return <div className="downloads-pager">
     <button type="button" className="downloads-pager-arrow" aria-label={t("Previous")}
       aria-disabled={at <= 0} onClick={() => at > 0 && onTurn(-1)}>‹</button>
+    {pages <= 8 && <span className="downloads-pager-dots" aria-hidden="true">
+      {Array.from({ length: pages }, (_, position) => <span key={position} className={`downloads-dot${position === at ? " is-now" : ""}`} />)}
+    </span>}
     <span className="downloads-pager-text">{t("Page {n} of {m}", { n: at + 1, m: pages })}</span>
     <button type="button" className="downloads-pager-arrow" aria-label={t("Next")}
       aria-disabled={at >= pages - 1} onClick={() => at < pages - 1 && onTurn(1)}>›</button>
@@ -184,7 +197,7 @@ function useRates(jobs: InstallJob[]) {
   return rates;
 }
 
-/** An install still running: the whole row is its own progress, from the step it is on to the rate. */
+/** An install still running: its own card, with the step it is on and the rate it is going. */
 function NowCard({ job, rate, focused, onPress }: {
   job: InstallJob; rate: number; focused: boolean; onPress: () => void;
 }) {
@@ -192,7 +205,7 @@ function NowCard({ job, rate, focused, onPress }: {
   const detail = job.phase === "download" ? downloadDetail(job, rate) : jobText(job);
   return <button type="button" className={`downloads-now${focused ? " is-focused" : ""}`} onClick={onPress}>
     <span className="downloads-now-head">
-      <AsterIcon name="download" />
+      <span className="downloads-live-dot" aria-hidden="true" />
       <span className="downloads-now-name">{job.name}</span>
       {progress !== null && <span className="downloads-now-percent">{percentText(progress)}</span>}
     </span>
@@ -268,24 +281,26 @@ function Picker({ mode, start, onFolder, onArchive, onTorrent, onClose }: {
         {actions.map((entry, position) => <button key={entry.key} type="button"
           className={`downloads-row${position === at ? " is-focused" : ""}`}
           onClick={() => { setIndex(position); entry.run(); }}>
-          <AsterIcon name={entry.icon} />
-          <span className="downloads-row-title">{entry.label}</span>
+          <span className="downloads-badge"><AsterIcon name={entry.icon} /></span>
+          <span className="downloads-row-text"><span className="downloads-row-title">{entry.label}</span></span>
         </button>)}
         {folders.map((entry, offset) => {
           const position = actions.length + offset;
           return <button key={entry.path} type="button" className={`downloads-row${position === at ? " is-focused" : ""}`}
             onClick={() => { setIndex(position); setPath(entry.path); }}>
-            <AsterIcon name="folder" />
-            <span className="downloads-row-title">{entry.name}</span>
+            <span className="downloads-badge"><AsterIcon name="folder" /></span>
+            <span className="downloads-row-text"><span className="downloads-row-title">{entry.name}</span></span>
           </button>;
         })}
         {files.map((entry, offset) => {
           const position = actions.length + folders.length + offset;
           return <button key={entry.path} type="button" className={`downloads-row${position === at ? " is-focused" : ""}`}
             onClick={() => { setIndex(position); if (mode === "archive") onArchive(entry.path); else onTorrent(entry.path); }}>
-            <AsterIcon name="archive" />
-            <span className="downloads-row-title">{entry.name}</span>
-            {entry.size ? <span className="downloads-row-detail">{size(entry.size)}</span> : null}
+            <span className="downloads-badge"><AsterIcon name="archive" /></span>
+            <span className="downloads-row-text">
+              <span className="downloads-row-title">{entry.name}</span>
+              {entry.size ? <span className="downloads-row-detail">{size(entry.size)}</span> : null}
+            </span>
           </button>;
         })}
         {listing && total === 0 && <p className="downloads-empty">{mode === "archive" ? t("No archive in this folder") : mode === "torrent" ? t("No torrent in this folder") : t("No folder here")}</p>}
@@ -319,9 +334,11 @@ function LinkPanel({ page, links, onPick, onClose }: {
         {links.map((link, position) => (
           <button key={link.url} type="button" className={`downloads-row${position === index ? " is-focused" : ""}`}
             onClick={() => { setIndex(position); onPick(link); }}>
-            <AsterIcon name="archive" />
-            <span className="downloads-row-title">{link.name}</span>
-            <span className="downloads-row-detail">{hostOf(link.url)}</span>
+            <span className="downloads-badge"><AsterIcon name="archive" /></span>
+            <span className="downloads-row-text">
+              <span className="downloads-row-title">{link.name}</span>
+              <span className="downloads-row-detail">{hostOf(link.url)}</span>
+            </span>
           </button>
         ))}
       </div>
@@ -358,6 +375,7 @@ export function Downloads({ active }: { active: boolean }) {
   const games = useStore((state) => state.games);
   const [torrents, setTorrents] = useState<string | null>(null);
   const list = useRef<HTMLDivElement>(null);
+  const selection = useId();
   const autoInstall = useStore((state) => state.settings?.aster?.autoInstallDownloads === true);
   /** The downloads that finish into the library on their own, and the presses that started them. */
   const watched = useRef<string[]>(watchedDownloads());
@@ -679,7 +697,6 @@ export function Downloads({ active }: { active: boolean }) {
   if (focused?.kind === "add" || focused?.kind === "link") hints.push(["x", t("Paste from clipboard")]);
   if (focused?.kind === "entry") hints.push(["x", t("Remove")]);
   if (focused?.kind === "game") hints.push(["x", t("Delete")]);
-  if (focused?.kind === "job" && !jobRunning(focused.job)) hints.push(["a", t("Select")]);
   if (linked) hints.push(["y", t("Refresh")]);
   useHints(hints, Layer.view, active && !busy);
 
@@ -706,33 +723,41 @@ export function Downloads({ active }: { active: boolean }) {
     if (row.kind === "account") {
       return <button key={row.key} type="button" className={`downloads-row downloads-account${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
-        <AsterIcon name="cloud" />
-        <span className="downloads-row-title">{account?.linked ? t("TorBox is connected") : t("TorBox")}</span>
-        <span className="downloads-row-detail">{account?.linked ? [account.email, account.plan].filter(Boolean).join(" · ") : t("Connect TorBox")}</span>
+        <span className="downloads-badge is-accent"><AsterIcon name="cloud" /></span>
+        <span className="downloads-row-text">
+          <span className="downloads-row-title">{account?.linked ? t("TorBox is connected") : t("TorBox")}</span>
+          <span className="downloads-row-detail">{account?.linked ? [account.email, account.plan].filter(Boolean).join(" · ") : t("Connect TorBox")}</span>
+        </span>
       </button>;
     }
     if (row.kind === "destination") {
       return <button key={row.key} type="button" className={`downloads-row${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
-        <AsterIcon name="folder" />
-        <span className="downloads-row-title">{t("Where games go")}</span>
-        <span className="downloads-row-detail">{destination || t("Choose folder")}</span>
+        <span className="downloads-badge"><AsterIcon name="folder" /></span>
+        <span className="downloads-row-text">
+          <span className="downloads-row-title">{t("Where games go")}</span>
+          <span className="downloads-row-detail">{destination || t("Choose folder")}</span>
+        </span>
       </button>;
     }
     if (row.kind === "auto") {
       return <button key={row.key} type="button" className={`downloads-row${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
-        <AsterIcon name={autoInstall ? "check" : "restore"} />
-        <span className="downloads-row-title">{t("Install downloads on their own")}</span>
-        <span className="downloads-row-detail">{autoInstall ? t("On") : t("Off")}{autoInstall && watching > 0 ? ` · ${watching}` : ""}</span>
+        <span className={`downloads-badge${autoInstall ? " is-good" : ""}`}><AsterIcon name={autoInstall ? "check" : "restore"} /></span>
+        <span className="downloads-row-text">
+          <span className="downloads-row-title">{t("Install downloads on their own")}</span>
+          <span className="downloads-row-detail">{autoInstall ? t("On") : t("Off")}{autoInstall && watching > 0 ? ` · ${watching}` : ""}</span>
+        </span>
       </button>;
     }
     if (row.kind === "refresh") {
       return <button key={row.key} type="button" className={`downloads-row${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
-        <AsterIcon name="libraryRefresh" />
-        <span className="downloads-row-title">{t("Refresh")}</span>
-        <span className="downloads-row-detail">{queueError ?? ""}</span>
+        <span className="downloads-badge"><AsterIcon name="libraryRefresh" /></span>
+        <span className="downloads-row-text">
+          <span className="downloads-row-title">{t("Refresh")}</span>
+          {queueError && <span className="downloads-row-detail is-bad">{queueError}</span>}
+        </span>
       </button>;
     }
     if (row.kind === "add" || row.kind === "torrent" || row.kind === "archive" || row.kind === "link") {
@@ -743,7 +768,7 @@ export function Downloads({ active }: { active: boolean }) {
       const icon = row.kind === "add" ? "addGame" : row.kind === "torrent" ? "download" : row.kind === "archive" ? "archive" : "link";
       return <button key={row.key} type="button" className={`downloads-tile${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
-        <AsterIcon name={icon} />
+        <span className="downloads-tile-icon"><AsterIcon name={icon} /></span>
         <span className="downloads-tile-label">{label}</span>
       </button>;
     }
@@ -752,21 +777,28 @@ export function Downloads({ active }: { active: boolean }) {
       const progress = entryProgress(entry);
       return <button key={row.key} type="button" className={`downloads-row downloads-download${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
-        <AsterIcon name={entry.kind === "torrent" ? "download" : entry.kind === "usenet" ? "archive" : "link"} />
-        <span className="downloads-row-title">{entry.name}</span>
-        <span className="downloads-row-detail">
-          <span className={`downloads-state${entry.ready ? " is-ready" : ""}`}>{entryState(entry)}</span>
-          {` · ${percentText(progress)} · ${entryDetail(entry)}`}
+        <span className={`downloads-badge${entry.ready ? " is-good" : " is-accent"}`}>
+          <AsterIcon name={entry.kind === "torrent" ? "download" : entry.kind === "usenet" ? "archive" : "link"} />
         </span>
+        <span className="downloads-row-text">
+          <span className="downloads-row-title">{entry.name}</span>
+          <span className="downloads-row-detail">
+            <span className={`downloads-state${entry.ready ? " is-ready" : ""}`}>{entryState(entry)}</span>
+            {` · ${entryDetail(entry)}`}
+          </span>
+        </span>
+        <span className={`downloads-percent${entry.ready ? " is-ready" : ""}`}>{percentText(progress)}</span>
         <Bar value={progress} />
       </button>;
     }
     if (row.kind === "game") {
       return <button key={row.key} type="button" className={`downloads-row downloads-installed${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
-        <AsterIcon name="folder" />
-        <span className="downloads-row-title">{row.game.name}</span>
-        <span className="downloads-row-detail">{row.game.installDir}</span>
+        <span className="downloads-badge is-good"><AsterIcon name="folder" /></span>
+        <span className="downloads-row-text">
+          <span className="downloads-row-title">{row.game.name}</span>
+          <span className="downloads-row-detail">{row.game.installDir}</span>
+        </span>
       </button>;
     }
     const job = row.job;
@@ -776,9 +808,13 @@ export function Downloads({ active }: { active: boolean }) {
     }
     return <button key={row.key} type="button" className={`downloads-row downloads-job is-${job.phase}${isFocused ? " is-focused" : ""}`}
       onClick={() => { focus(); activate(row); }}>
-      <AsterIcon name={job.phase === "done" ? "check" : job.phase === "failed" ? "warning" : "trash"} />
-      <span className="downloads-row-title">{job.name}</span>
-      <span className="downloads-row-detail">{jobText(job)}</span>
+      <span className={`downloads-badge${job.phase === "done" ? " is-good" : job.phase === "failed" ? " is-bad" : ""}`}>
+        <AsterIcon name={job.phase === "done" ? "check" : job.phase === "failed" ? "warning" : "trash"} />
+      </span>
+      <span className="downloads-row-text">
+        <span className="downloads-row-title">{job.name}</span>
+        <span className="downloads-row-detail">{jobText(job)}</span>
+      </span>
     </button>;
   };
 
@@ -793,13 +829,13 @@ export function Downloads({ active }: { active: boolean }) {
     if (page === "installs") {
       return <>
         <div className="downloads-list">{rows.map(renderRow)}</div>
-        {!rows.length && <p className="downloads-empty">{t("Nothing is downloading right now")}</p>}
+        {!rows.length && <Nothing icon="restore" label={t("Nothing is downloading right now")} />}
       </>;
     }
     if (page === "installed") {
       return <>
         <div className="downloads-list">{rows.map(renderRow)}</div>
-        {!rows.length && <p className="downloads-empty">{t("Nothing is installed from Downloads yet")}</p>}
+        {!rows.length && <Nothing icon="library" label={t("Nothing is installed from Downloads yet")} />}
         {gamePages > 1 && <Pager at={gamesAt} pages={gamePages} onTurn={turnPage} />}
       </>;
     }
@@ -812,9 +848,9 @@ export function Downloads({ active }: { active: boolean }) {
       {rows.slice(0, head).map((row, offset) => renderRow(row, offset))}
       <div className="downloads-actions">{rows.slice(head, head + 4).map((row, offset) => renderRow(row, head + offset))}</div>
       <div className="downloads-list">{rows.slice(head + 4).map((row, offset) => renderRow(row, head + 4 + offset))}</div>
-      {linked && entries !== null && !queue.length && <p className="downloads-empty">{t("Nothing is waiting in TorBox. Add a download to start.")}</p>}
+      {linked && entries !== null && !queue.length && <Nothing icon="download" label={t("Nothing is waiting in TorBox. Add a download to start.")} />}
       {linked && entries === null && !queueError && <div className="downloads-waiting"><AsterLoader /></div>}
-      {!linked && <p className="downloads-empty">{t("Connect TorBox with the API key from torbox.app/settings to see your downloads here.")}</p>}
+      {!linked && <Nothing icon="cloud" label={t("Connect TorBox with the API key from torbox.app/settings to see your downloads here.")} />}
       {queuePages > 1 && <Pager at={queueAt} pages={queuePages} onTurn={turnPage} />}
     </>;
   })();
@@ -822,35 +858,41 @@ export function Downloads({ active }: { active: boolean }) {
   return <main className="aster-tab-page downloads" aria-label={t("Downloads")}>
     <header className="downloads-head">
       <div className="downloads-head-text">
+        <span className="eyebrow">{t("TorBox")}</span>
         <h1>{t("Downloads")}</h1>
         <p>{t("Aster unpacks what TorBox holds into the folder you choose, then adds the game to your library.")}</p>
       </div>
       {now && page !== "installs" && <button type="button" className="downloads-running" onClick={() => setPage("installs")}>
-        <AsterIcon name="download" />
+        <span className="downloads-live-dot" aria-hidden="true" />
         <span className="downloads-running-name">{now.name}</span>
         <span className="downloads-running-value">
           {(() => { const progress = jobProgress(now); return progress === null ? t("Installing") : percentText(progress); })()}
         </span>
-        <Bar value={jobProgress(now)} />
+        <Bar value={jobProgress(now)} tall />
       </button>}
     </header>
 
     <nav className="downloads-tabs" role="group" aria-label={t("Tabs")}>
       <HintGlyphButton button="lb" label={`${t("Tabs")} ←`} onActivate={() => shiftPage(-1)} />
-      {PAGES.map((entry) => <button key={entry.id} type="button" className={`downloads-tab${page === entry.id ? " is-active" : ""}`}
-        aria-pressed={page === entry.id} onClick={() => setPage(entry.id)}>
-        <AsterIcon name={entry.icon} />
-        <span className="downloads-tab-label">{t(entry.label)}</span>
-        {counts[entry.id] > 0 && <span className="downloads-tab-count">{counts[entry.id]}</span>}
-      </button>)}
+      <div className="downloads-tab-rail">
+        {PAGES.map((entry) => <button key={entry.id} type="button" className={`downloads-tab${page === entry.id ? " is-active" : ""}`}
+          aria-pressed={page === entry.id} onClick={() => setPage(entry.id)}>
+          {page === entry.id && <motion.span layoutId={`downloads-selection-${selection}`} className="downloads-tab-selection"
+            transition={spring.rail} aria-hidden="true" />}
+          <AsterIcon name={entry.icon} />
+          <span className="downloads-tab-label">{t(entry.label)}</span>
+          {counts[entry.id] > 0 && <span className="downloads-tab-count">{counts[entry.id]}</span>}
+        </button>)}
+      </div>
       <HintGlyphButton button="rb" label={`${t("Tabs")} →`} onActivate={() => shiftPage(1)} />
     </nav>
 
     {queueError && page !== "setup" && <p className="downloads-error">{queueError}</p>}
 
-    <div className={`downloads-page is-${page}`} ref={list}>
+    <motion.div key={page} className={`downloads-page is-${page}`} ref={list}
+      initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: .26, ease }}>
       {pageBody}
-    </div>
+    </motion.div>
 
     {connecting && <KeyFlow service="TorBox" title={t("Connect TorBox")}
       intro={t("TorBox keeps the downloads; Aster unpacks them and adds the games to your library.")}
