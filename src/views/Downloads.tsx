@@ -4,7 +4,7 @@ import { api, isTauri } from "../api";
 import { patchAster } from "../aster";
 import {
   browserAddress, closeBrowserPage, openBrowserPage, placeBrowserPage, reloadBrowserPage, showBrowserPage,
-  startAddress, stepBrowserPage, watchBrowserDownloads, watchBrowserPage, type BrowserBounds,
+  startAddress, stepBrowserPage, watchBrowserDownloads, watchBrowserPage, type BrowserBounds, type BrowserDownload,
 } from "../browser";
 import { ActionConfirmation } from "../components/ActionConfirmation";
 import { AsterIcon } from "../components/AsterIcon";
@@ -484,18 +484,29 @@ export function Downloads({ active }: { active: boolean }) {
     return () => stop();
   }, []);
 
+  /** A download taken from the page: TorBox has the link, and the install follows the same rules. */
+  function receiveDownload(download: BrowserDownload) {
+    if (download.error) return toast(t(download.error), "warn");
+    toast(download.added?.cached === true ? t("TorBox already had this one — it is ready now") : t("Added to TorBox"), "good");
+    if (autoRef.current && download.added?.id) settle(watchDownload("link", download.added.id));
+    refresh();
+  }
+
   // A download pressed on the page: TorBox takes the link, and the install follows the same rules.
   useEffect(() => {
     let stop = () => {};
-    void watchBrowserDownloads((download) => {
-      if (download.error) return toast(t(download.error), "warn");
-      toast(download.added?.cached === true ? t("TorBox already had this one — it is ready now") : t("Added to TorBox"), "good");
-      if (autoRef.current && download.added?.id) settle(watchDownload("link", download.added.id));
-      refresh();
-    }).then((off) => { stop = off; });
+    void watchBrowserDownloads(receiveDownload).then((off) => { stop = off; });
     return () => stop();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  /** The preview has no page of the web to load: its stand-in takes the same path a real link does. */
+  const demoDownload = () => {
+    const url = "https://example.com/Preview%20Game.rar";
+    torboxAdd("link", url, "Preview Game")
+      .then((added) => receiveDownload({ url, name: "Preview Game", added, error: null }))
+      .catch((error) => toast(errorText(error), "warn"));
+  };
 
   /** The games Aster installed into this folder: the ones it can delete again. */
   const installed = (() => {
@@ -993,7 +1004,13 @@ export function Downloads({ active }: { active: boolean }) {
         <p className="downloads-browser-caption">{t("A download from this page goes to TorBox")}</p>
         <div className={`downloads-browser-stage${panelOpen ? " is-open" : ""}`} ref={stage}>
           {!panelOpen && <Nothing icon="link" label={t("No page is open. Open an address to start, and Aster keeps the page for next time.")} />}
-          {!isTauri && panelOpen && <p className="downloads-browser-note">{t("The page opens in the app window")}</p>}
+          {!isTauri && panelOpen && <div className="downloads-browser-stand-in">
+            <p className="downloads-browser-note">{t("Aster opens the page here in the app. This preview has no page of the web, so this stands in for it.")}</p>
+            <button type="button" className="downloads-browser-link" onClick={demoDownload}>
+              <AsterIcon name="download" />
+              <span>{t("Press a download")}</span>
+            </button>
+          </div>}
         </div>
       </div>;
     }
