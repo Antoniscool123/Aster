@@ -7,6 +7,7 @@ fn main() {
         .file(format!("{dir}/codec.cpp"))
         .compile("kodi_bitstream");
     display_lock();
+    youtube_proof();
     tauri_build::build()
 }
 
@@ -31,4 +32,18 @@ fn display_lock() {
     command.args(["/link", "user32.lib", "kernel32.lib"]);
     let status = command.status().expect("display lock compiler");
     assert!(status.success(), "display lock DLL failed to build");
+}
+/// The proof-of-origin script the hidden YouTube page runs (see src/youtube_proof.rs). It is not in
+/// the repository, so a build without it gets an empty script and YouTube plays without the proof,
+/// as it does when YouTube serves audio to a plain client. A machine that has the real file next to
+/// the module builds the real thing.
+fn youtube_proof() {
+    let script = "src/youtube_proof.js";
+    println!("cargo:rerun-if-changed={script}");
+    let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("youtube_proof.js");
+    if std::path::Path::new(script).is_file() {
+        std::fs::copy(script, &out).expect("youtube proof script");
+    } else {
+        std::fs::write(&out, []).expect("youtube proof placeholder");
+    }
 }

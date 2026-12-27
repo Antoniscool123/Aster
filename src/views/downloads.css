@@ -1,0 +1,475 @@
+/* The Downloads page: four pages of one thing — what TorBox holds, what Aster is installing,
+   what came out of it, and the few settings that stay the same.
+
+   Everything here reads the design tokens (src/design/tokens.css): the type ramp, the shape
+   scale, the veils and the two easings, so the page follows the theme and the accent the player
+   chose instead of carrying colours of its own. */
+
+.downloads { display: flex; flex-direction: column; gap: var(--ui-space-3); overflow: hidden; }
+
+/* ---- Head: an eyebrow with the brand's stem, the title, and the install that is running ---- */
+
+.downloads-head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--ui-space-6); }
+.downloads-head-text { min-inline-size: 0; }
+.downloads-head-text .eyebrow { display: inline-flex; align-items: center; gap: .55rem; margin: 0 0 .5rem; color: var(--ui-ink-3); }
+.downloads-head-text .eyebrow::before { content: ""; inline-size: 1.5rem; block-size: 2px; border-radius: 2px; background: var(--ui-accent); }
+.downloads-head-text h1 {
+  margin: 0;
+  font-size: var(--ui-text-title-1);
+  font-weight: var(--ui-w-title-1);
+  line-height: var(--ui-lh-title-1);
+  letter-spacing: var(--ui-track-title-1);
+}
+.downloads-head-text p { margin: var(--ui-space-2) 0 0; max-inline-size: 58ch; color: var(--ui-ink-2); font-size: var(--ui-text-body); line-height: var(--ui-lh-body); }
+
+.downloads-running {
+  display: grid;
+  flex: none;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--ui-space-1) var(--ui-space-3);
+  inline-size: min(26rem, 38vw);
+  padding: var(--ui-space-3) var(--ui-space-4);
+  border: 1px solid color-mix(in oklab, var(--ui-accent) 26%, var(--ui-line));
+  border-radius: var(--ui-radius-lg);
+  background: linear-gradient(180deg, color-mix(in oklab, var(--ui-accent) 7%, var(--ui-veil-2)), var(--ui-veil-1));
+  color: var(--ui-ink-1);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: border-color var(--ui-dur-base) var(--ui-ease-standard), background var(--ui-dur-base) var(--ui-ease-standard);
+}
+.downloads-running:hover { border-color: color-mix(in oklab, var(--ui-accent) 46%, var(--ui-line)); }
+.downloads-running-name { overflow: hidden; font-weight: 620; text-overflow: ellipsis; white-space: nowrap; }
+.downloads-running-value { color: var(--ui-ink-2); font-variant-numeric: tabular-nums; font-weight: 650; }
+.downloads-running .downloads-bar { grid-column: 1 / -1; margin-block-start: .3rem; }
+
+/* The install is live: one dot that breathes, nothing else. */
+.downloads-live-dot {
+  inline-size: .55rem;
+  block-size: .55rem;
+  border-radius: 50%;
+  background: var(--ui-accent);
+  box-shadow: 0 0 0 0 var(--ui-accent-glow);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .downloads-live-dot { animation: downloads-pulse 1.9s var(--ui-ease-out) infinite; }
+}
+@keyframes downloads-pulse {
+  0% { box-shadow: 0 0 0 0 var(--ui-accent-glow); }
+  70% { box-shadow: 0 0 0 .55rem transparent; }
+  100% { box-shadow: 0 0 0 0 transparent; }
+}
+
+/* ---- The tab strip: one rail, and a selection that slides between the four ---- */
+
+.downloads-tabs { display: flex; flex: none; align-items: center; gap: var(--ui-space-2); }
+.downloads-tab-rail {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-1);
+  padding: .25rem;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-veil-1);
+}
+.downloads-tab {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+  padding: .55rem .95rem;
+  border: 0;
+  border-radius: var(--ui-radius-md);
+  background: transparent;
+  color: var(--ui-ink-3);
+  font: inherit;
+  font-weight: var(--ui-w-label);
+  cursor: pointer;
+  transition: color var(--ui-dur-fast) var(--ui-ease-standard);
+}
+.downloads-tab:hover { color: var(--ui-ink-1); }
+.downloads-tab.is-active { color: var(--ui-ink-1); }
+.downloads-tab .aster-icon { inline-size: 1.15rem; block-size: 1.15rem; transition: color var(--ui-dur-base) var(--ui-ease-standard); }
+.downloads-tab.is-active .aster-icon { color: var(--ui-accent); }
+.downloads-tab-selection {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: var(--ui-veil-3);
+  box-shadow: inset 0 0 0 1px var(--ui-line-strong), var(--ui-elev-1);
+  pointer-events: none;
+}
+.downloads-tab-count {
+  display: inline-grid;
+  place-items: center;
+  min-inline-size: 1.4rem;
+  padding: 0 .35rem;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-veil-2);
+  color: var(--ui-ink-2);
+  font-size: var(--ui-text-micro);
+  font-weight: var(--ui-w-micro);
+  font-variant-numeric: tabular-nums;
+}
+.downloads-tab.is-active .downloads-tab-count { background: var(--ui-accent); color: var(--ui-on-ink); }
+
+/* ---- The page itself ---- */
+
+.downloads-page {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--ui-space-2);
+  min-block-size: 0;
+  padding-block-end: var(--ui-space-2);
+  padding-inline-end: .45rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.downloads-list { display: flex; flex-direction: column; gap: var(--ui-space-2); }
+
+/* The four ways a download starts, as one strip rather than four rows. */
+.downloads-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: var(--ui-space-2); }
+.downloads-tile {
+  display: flex;
+  align-items: center;
+  gap: var(--ui-space-3);
+  padding: var(--ui-space-3) var(--ui-space-4);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-veil-1);
+  color: var(--ui-ink-1);
+  font: inherit;
+  font-weight: var(--ui-w-label);
+  text-align: start;
+  cursor: pointer;
+  transition: background var(--ui-dur-fast) var(--ui-ease-standard),
+    border-color var(--ui-dur-base) var(--ui-ease-standard),
+    transform var(--ui-dur-base) var(--ui-ease-out),
+    box-shadow var(--ui-dur-base) var(--ui-ease-standard);
+}
+.downloads-tile:hover { background: var(--ui-veil-2); border-color: var(--ui-line-strong); transform: translateY(-1px); }
+.downloads-tile.is-focused { border-color: var(--ui-focus-color); box-shadow: var(--ui-focus); }
+.downloads-tile-icon {
+  display: grid;
+  flex: none;
+  place-items: center;
+  inline-size: 2.3rem;
+  block-size: 2.3rem;
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-veil-2);
+  color: var(--ui-ink-2);
+  transition: color var(--ui-dur-base) var(--ui-ease-standard), background var(--ui-dur-base) var(--ui-ease-standard);
+}
+.downloads-tile.is-focused .downloads-tile-icon { background: var(--ui-accent-soft); color: var(--ui-accent); }
+.downloads-tile-label { overflow-wrap: anywhere; }
+
+/* ---- Rows: a mark, the words, and the number when there is one ---- */
+
+.downloads-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .25rem var(--ui-space-3);
+  inline-size: 100%;
+  padding: var(--ui-space-3) var(--ui-space-4);
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-veil-1);
+  color: var(--ui-ink-1);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: background var(--ui-dur-fast) var(--ui-ease-standard),
+    border-color var(--ui-dur-base) var(--ui-ease-standard),
+    box-shadow var(--ui-dur-base) var(--ui-ease-standard);
+}
+.downloads-row:hover { background: var(--ui-veil-2); border-color: var(--ui-line-strong); }
+.downloads-row.is-focused { background: var(--ui-veil-2); border-color: var(--ui-focus-color); box-shadow: var(--ui-focus); }
+.downloads-account { background: var(--ui-veil-2); }
+
+.downloads-badge {
+  display: grid;
+  flex: none;
+  place-items: center;
+  inline-size: 2.2rem;
+  block-size: 2.2rem;
+  border-radius: var(--ui-radius-sm);
+  background: var(--ui-veil-2);
+  color: var(--ui-ink-2);
+}
+.downloads-badge .aster-icon { inline-size: 1.15rem; block-size: 1.15rem; }
+.downloads-badge.is-accent { background: var(--ui-accent-soft); color: var(--ui-accent); }
+.downloads-badge.is-good { background: color-mix(in oklab, var(--ui-good) 16%, transparent); color: var(--ui-good); }
+.downloads-badge.is-bad { background: color-mix(in oklab, var(--ui-bad) 16%, transparent); color: var(--ui-bad); }
+
+.downloads-row-text { display: flex; flex-direction: column; gap: .22rem; min-inline-size: 0; }
+.downloads-row-title { font-weight: 620; overflow-wrap: anywhere; }
+.downloads-row-detail { color: var(--ui-ink-2); font-size: var(--ui-text-caption); line-height: var(--ui-lh-caption); overflow-wrap: anywhere; }
+.downloads-row-detail.is-bad { color: var(--ui-bad); }
+
+/* A download carries its bar across the row, under the words. */
+.downloads-download .downloads-bar, .downloads-job .downloads-bar { grid-column: 1 / -1; margin-block-start: .35rem; }
+
+.downloads-percent { color: var(--ui-ink-2); font-weight: 650; font-variant-numeric: tabular-nums; }
+.downloads-percent.is-ready { color: var(--ui-good); }
+
+.downloads-state {
+  display: inline-block;
+  padding: .06rem .5rem;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-veil-2);
+  color: var(--ui-ink-2);
+  font-size: var(--ui-text-micro);
+  font-weight: var(--ui-w-micro);
+}
+.downloads-state.is-ready { background: color-mix(in oklab, var(--ui-good) 20%, transparent); color: var(--ui-good); }
+
+/* ---- The bars: one that fills, one that only moves when the step cannot count ---- */
+
+.downloads-bar {
+  display: block;
+  block-size: .32rem;
+  overflow: hidden;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-surface-3);
+  box-shadow: inset 0 0 0 1px var(--ui-line);
+}
+.downloads-bar.is-tall { block-size: .52rem; }
+.downloads-bar > span {
+  position: relative;
+  display: block;
+  block-size: 100%;
+  overflow: hidden;
+  border-radius: inherit;
+  background: linear-gradient(90deg, color-mix(in oklab, var(--ui-accent) 55%, var(--ui-surface-3)), var(--ui-accent));
+  box-shadow: 0 0 .7rem var(--ui-accent-glow);
+  transition: width var(--ui-dur-move) var(--ui-ease-out);
+}
+/* Unpacking with 7-Zip can't say how far along it is: the bar keeps moving instead of filling. */
+.downloads-bar.is-unknown > span { inline-size: 32%; animation: downloads-running 1.15s ease-in-out infinite; }
+@keyframes downloads-running {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(320%); }
+}
+/* A bar with a length runs a slow light along itself, so a slow download still looks alive. */
+@media (prefers-reduced-motion: no-preference) {
+  .downloads-now .downloads-bar > span::after,
+  .downloads-running .downloads-bar > span::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(100deg, transparent 26%, rgb(255 255 255 / .38) 50%, transparent 74%);
+    transform: translateX(-100%);
+    animation: downloads-sheen 2.6s var(--ui-ease-standard) infinite;
+  }
+}
+@keyframes downloads-sheen {
+  to { transform: translateX(100%); }
+}
+
+/* ---- An install still running: its own card, with the step it is on and the rate ---- */
+
+.downloads-now {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-2);
+  inline-size: 100%;
+  padding: var(--ui-space-4) var(--ui-space-4) calc(var(--ui-space-3) + .1rem);
+  border: 1px solid color-mix(in oklab, var(--ui-accent) 30%, var(--ui-line));
+  border-radius: var(--ui-radius-lg);
+  background:
+    radial-gradient(120% 150% at 0% 0%, color-mix(in oklab, var(--ui-accent) 13%, transparent), transparent 62%),
+    linear-gradient(180deg, var(--ui-veil-2), var(--ui-veil-1));
+  color: var(--ui-ink-1);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  box-shadow: var(--ui-elev-1);
+  transition: border-color var(--ui-dur-base) var(--ui-ease-standard), box-shadow var(--ui-dur-base) var(--ui-ease-standard);
+}
+.downloads-now:hover { border-color: color-mix(in oklab, var(--ui-accent) 50%, var(--ui-line)); }
+.downloads-now.is-focused { border-color: var(--ui-focus-color); box-shadow: var(--ui-focus), var(--ui-elev-1); }
+.downloads-now-head { display: flex; align-items: center; gap: var(--ui-space-3); }
+.downloads-now-name { flex: 1; font-weight: 660; overflow-wrap: anywhere; }
+.downloads-now-percent {
+  font-size: var(--ui-text-title-2);
+  font-weight: 680;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: var(--ui-track-title-2);
+}
+.downloads-now-detail { color: var(--ui-ink-2); font-size: var(--ui-text-caption); font-variant-numeric: tabular-nums; }
+
+/* The steps as chips: reached ones settle, the one in progress carries the accent. */
+.downloads-steps { display: flex; flex-wrap: wrap; gap: var(--ui-space-1); margin-block-start: .1rem; }
+.downloads-step {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  padding: .2rem .6rem;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-veil-1);
+  color: var(--ui-ink-3);
+  font-size: var(--ui-text-micro);
+  font-weight: var(--ui-w-micro);
+  letter-spacing: var(--ui-track-micro);
+  text-transform: uppercase;
+  transition: background var(--ui-dur-base) var(--ui-ease-standard), color var(--ui-dur-base) var(--ui-ease-standard);
+}
+.downloads-step-dot { inline-size: .38rem; block-size: .38rem; border-radius: 50%; background: currentColor; opacity: .55; }
+.downloads-step.is-now { background: var(--ui-accent-soft); color: var(--ui-ink-1); }
+.downloads-step.is-now .downloads-step-dot { background: var(--ui-accent); opacity: 1; box-shadow: 0 0 0 3px color-mix(in oklab, var(--ui-accent) 22%, transparent); }
+.downloads-step.is-done { color: var(--ui-ink-2); }
+.downloads-step.is-done .downloads-step-dot { background: var(--ui-good); opacity: 1; }
+
+/* ---- Which page of a longer list this is ---- */
+
+.downloads-pager { display: flex; align-items: center; justify-content: center; gap: var(--ui-space-3); padding: var(--ui-space-2) 0 .2rem; color: var(--ui-ink-3); font-size: var(--ui-text-caption); }
+.downloads-pager-arrow {
+  display: grid;
+  place-items: center;
+  inline-size: 2rem;
+  block-size: 2rem;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-veil-1);
+  color: var(--ui-ink-1);
+  font: inherit;
+  font-size: 1.05rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background var(--ui-dur-fast) var(--ui-ease-standard), border-color var(--ui-dur-fast) var(--ui-ease-standard);
+}
+.downloads-pager-arrow:hover { background: var(--ui-veil-2); border-color: var(--ui-line-strong); }
+.downloads-pager-arrow[aria-disabled="true"] { opacity: .32; cursor: default; }
+.downloads-pager-dots { display: flex; align-items: center; gap: .3rem; }
+.downloads-dot {
+  inline-size: .4rem;
+  block-size: .4rem;
+  border-radius: var(--ui-radius-pill);
+  background: var(--ui-line-strong);
+  transition: inline-size var(--ui-dur-move) var(--ui-ease-out), background var(--ui-dur-base) var(--ui-ease-standard);
+}
+.downloads-dot.is-now { inline-size: 1.15rem; background: var(--ui-accent); }
+.downloads-pager-text { font-variant-numeric: tabular-nums; }
+
+/* ---- Nothing here yet ---- */
+
+.downloads-nothing { display: grid; justify-items: center; gap: var(--ui-space-3); padding: 2.6rem var(--ui-space-4) 1.6rem; text-align: center; color: var(--ui-ink-3); }
+.downloads-nothing-icon {
+  display: grid;
+  place-items: center;
+  inline-size: 3.2rem;
+  block-size: 3.2rem;
+  border: 1px solid var(--ui-line);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-veil-1);
+  color: var(--ui-ink-3);
+}
+.downloads-nothing-icon .aster-icon { inline-size: 1.4rem; block-size: 1.4rem; }
+.downloads-nothing p { margin: 0; max-inline-size: 36ch; font-size: var(--ui-text-caption); line-height: var(--ui-lh-caption); }
+
+/* ---- What went wrong, and what is still on its way ---- */
+
+.downloads-job.is-done .downloads-badge { background: color-mix(in oklab, var(--ui-good) 16%, transparent); color: var(--ui-good); }
+.downloads-job.is-failed .downloads-badge { background: color-mix(in oklab, var(--ui-bad) 16%, transparent); color: var(--ui-bad); }
+.downloads-job.is-failed .downloads-row-detail, .downloads-error { color: var(--ui-bad); }
+
+.downloads-error { margin: 0; font-size: var(--ui-text-caption); }
+.downloads-empty { margin: 0; padding: var(--ui-space-4) .3rem 0; color: var(--ui-ink-3); }
+.downloads-waiting { display: grid; place-items: center; padding: 2rem 0; }
+
+/* ---- Choosing a folder, or the archive to unpack: the same browser over the page ---- */
+
+.downloads-backdrop {
+  position: fixed;
+  z-index: 40;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--ui-scrim);
+}
+.downloads-picker {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-3);
+  inline-size: min(46rem, 92vw);
+  max-block-size: min(82vh, 42rem);
+  padding: var(--ui-space-6) var(--ui-space-6) var(--ui-space-5);
+  border: 1px solid var(--ui-line-strong);
+  border-radius: var(--ui-radius-xl);
+  background: var(--ui-surface-1);
+  box-shadow: var(--ui-elev-3);
+}
+.downloads-picker h2 { margin: 0; font-size: var(--ui-text-title-3); font-weight: var(--ui-w-title-3); letter-spacing: var(--ui-track-title-3); }
+.downloads-path { margin: .25rem 0 0; color: var(--ui-ink-3); font-size: var(--ui-text-caption); overflow-wrap: anywhere; }
+.downloads-picker .downloads-rows {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ui-space-2);
+  min-block-size: 0;
+  padding-inline-end: .3rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+@media (max-width: 1100px) {
+  .downloads-running { inline-size: min(20rem, 40vw); }
+}
+@media (max-width: 900px) {
+  .downloads-head { flex-direction: column; }
+  .downloads-running { inline-size: 100%; }
+  .downloads-tab-rail { flex-wrap: wrap; }
+}
+
+/* The browser page: the buttons sit across the top, the page itself takes what is left. Its panel
+   is a child of the window placed over the stage, so the stage only holds the empty state. */
+.downloads-page.is-browser { overflow: hidden; }
+.downloads-browser { display: flex; flex: 1; flex-direction: column; gap: var(--ui-space-2); min-block-size: 0; }
+.downloads-browser-bar { display: flex; flex-wrap: wrap; gap: var(--ui-space-2); }
+.downloads-browser-bar .browser-action {
+  grid-template-columns: auto minmax(0, auto);
+  inline-size: auto;
+  padding: .4rem .7rem .4rem .45rem;
+  gap: var(--ui-space-2);
+}
+.downloads-browser-bar .browser-action .downloads-badge { inline-size: 1.7rem; block-size: 1.7rem; }
+.downloads-browser-bar .browser-action .downloads-row-title { font-size: .86rem; font-weight: 600; white-space: nowrap; }
+.downloads-browser-bar .browser-action .downloads-row-detail {
+  max-inline-size: 14rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.downloads-browser-caption { margin: 0; color: var(--ui-ink-3); font-size: var(--ui-text-caption); line-height: var(--ui-lh-caption); }
+.downloads-browser-stage {
+  display: grid;
+  flex: 1;
+  place-items: center;
+  min-block-size: 9rem;
+  border: 1px dashed var(--ui-line-strong);
+  border-radius: var(--ui-radius-lg);
+  background: var(--ui-veil-1);
+}
+.downloads-browser-stage.is-open { border-style: solid; border-color: var(--ui-line); background: var(--ui-veil-2); }
+.downloads-browser-note { margin: 0; padding: var(--ui-space-4); color: var(--ui-ink-2); font-size: var(--ui-text-caption); }
+/* The preview's stand-in for the page of the web the app opens in the same place. */
+.downloads-browser-stand-in { display: flex; flex-direction: column; align-items: center; gap: var(--ui-space-3); padding: var(--ui-space-4); }
+.downloads-browser-link {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ui-space-2);
+  padding: .55rem .9rem;
+  border: 1px solid var(--ui-line-strong);
+  border-radius: var(--ui-radius-md);
+  background: var(--ui-veil-2);
+  color: var(--ui-ink-1);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+.downloads-browser-link:hover { background: var(--ui-veil-3); border-color: var(--ui-focus-color); }

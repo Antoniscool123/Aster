@@ -1,0 +1,244 @@
+name: Build and release
+
+# Builds the Windows installer with the same pipeline as a local release: `tauri build` makes the
+# MSI, and src-tauri/setup/Build.ps1 wraps it into the standalone Aster-Setup.exe that the download
+# button points at. Both go up on a new release.
+#
+# Pull requests run the same build without the release: the installer is the check. A pushed tag
+# builds too, and leaves a draft: a tag is a build, publishing it is a click (or a hand-started run
+# with Publish ticked).
+#
+# One thing only the release machine has: the Cemu TV-frame package (work/package-resources/
+# CemuReady-2.6), which is built locally and pinned by hash. It is not in the repository, so a
+# checkout without it is built without it — the app falls back to the stock Cemu, and the run's
+# summary says so.
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (empty: v plus the version in package.json)"
+        required: false
+        default: ""
+      publish:
+        description: Publish the release instead of leaving it a draft
+        type: boolean
+        default: false
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    # The installer is worth building for anything that can reach it; prose changes are not.
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  # Two pull requests in a row only need the newer installer; a release run is never cut short.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  windows:
+    name: Windows installer
+    runs-on: windows-latest
+    timeout-minutes: 150
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # The crate lives in src-tauri; its target folder is the one worth keeping between runs.
+          workspaces: src-tauri -> target
+
+      - name: Install the interface's packages
+        run: npm ci
+
+      - name: Interface tests
+        # The translation and icon catalogs fail loudly here rather than in a released installer.
+        run: node --test "src/*.test.mjs"
+
+      - name: Read the version
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          $tag = "${{ inputs.tag }}".Trim()
+          if (!$tag) { $tag = "v$version" }
+          if ($tag -cnotmatch '^v\d+\.\d+\.\d+$') { throw "A release tag looks like v1.2.3, not '$tag'." }
+          # The MSI carries this version and Aster Setup refuses one that disagrees with it.
+          if ($tag -cne "v$version") { throw "The tag $tag does not match package.json, which says $version." }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+      - name: Leave the Cemu package out when this machine has none
+        id: cemu
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = 'work/package-resources/CemuReady-2.6'
+          if (Test-Path -LiteralPath $package) {
+            "cemu=present" >> $env:GITHUB_OUTPUT
+            "The Cemu TV-frame package is in this checkout: the installer carries it." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          # The bundle resources point at that folder; without it the bundle cannot be built at all,
+          # so the line is dropped for this run only, in the workspace, never in the repository.
+          $config = 'src-tauri/tauri.conf.json'
+          $text = Get-Content -LiteralPath $config -Raw
+          # Either the comma after the entry or the one before it goes with it, whichever is there.
+          $patterns = @(
+            '\s*"\.\./\.\./work/package-resources/CemuReady-2\.6"\s*:\s*"CemuReady"\s*,',
+            ',?\s*"\.\./\.\./work/package-resources/CemuReady-2\.6"\s*:\s*"CemuReady"'
+          )
+          $edited = $text
+          foreach ($pattern in $patterns) {
+            $candidate = [regex]::Replace($text, $pattern, '')
+            if ($candidate -cne $text) { $edited = $candidate; break }
+          }
+          if ($edited -ceq $text) { throw 'The Cemu resource line is not where this workflow expects it: check src-tauri/tauri.conf.json.' }
+          $null = $edited | ConvertFrom-Json
+          Set-Content -LiteralPath $config -Value $edited -NoNewline
+          "cemu=missing" >> $env:GITHUB_OUTPUT
+          "**Built without the Cemu TV-frame package** (work/package-resources/CemuReady-2.6 is not in this checkout): Cemu games start the stock emulator." >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Build the interface
+        # generate_context! reads dist/ while the crate compiles, so it has to exist first.
+        run: npm run build
+
+      - name: Check the Rust
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # cargo's errors are what a failed run has to spell out: the log file itself is not
+          # readable from the run's page, annotations are.
+          & cargo check --manifest-path src-tauri/Cargo.toml --all-targets 2>&1 | Tee-Object -FilePath cargo-check.log
+          $code = $LASTEXITCODE
+          if (!$code) { exit 0 }
+          $lines = @(Get-Content -LiteralPath cargo-check.log)
+          $first = $lines | Select-String -Pattern '^error(\[E\d+\])?:' | Select-Object -First 1
+          if ($first) {
+            $from = $first.LineNumber - 1
+            $block = ($lines[$from..([Math]::Min($lines.Count - 1, $from + 120))] -join "`n")
+            $block = $block.Substring(0, [Math]::Min(7000, $block.Length))
+            Write-Output ("::error::" + ($block -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'))
+          }
+          $lines | Select-String -Pattern '^error(\[E\d+\])?:' | Select-Object -First 10 | ForEach-Object {
+            Write-Output ("::error::" + ($_.Line -replace '%', '%25'))
+          }
+          throw "cargo check failed ($code)."
+
+      - name: Build the MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & npx tauri build --bundles msi 2>&1 | Tee-Object -FilePath tauri-build.log
+          $code = $LASTEXITCODE
+          if (!$code) { exit 0 }
+          # Whatever stopped it — a compiler error or the bundler — goes out as an annotation.
+          $lines = @(Get-Content -LiteralPath tauri-build.log)
+          $first = $lines | Select-String -Pattern '^error(\[E\d+\])?:|error ' | Select-Object -First 1
+          if ($first) {
+            $from = [Math]::Max(0, $first.LineNumber - 3)
+            $block = ($lines[$from..([Math]::Min($lines.Count - 1, $from + 120))] -join "`n")
+            $block = $block.Substring(0, [Math]::Min(7000, $block.Length))
+            Write-Output ("::error::" + ($block -replace '%', '%25' -replace "`r", '' -replace "`n", '%0A'))
+          }
+          throw "tauri build failed ($code)."
+
+      - name: Wrap the MSI into Aster-Setup.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msi = @(Get-ChildItem -LiteralPath 'src-tauri/target/release/bundle/msi' -Filter '*.msi' -ErrorAction SilentlyContinue)
+          if ($msi.Count -ne 1) { throw "Expected one MSI, found $($msi.Count)." }
+          New-Item -ItemType Directory -Force -Path release | Out-Null
+          Copy-Item -LiteralPath $msi[0].FullName -Destination (Join-Path release $msi[0].Name)
+          # Build.ps1 checks the version inside the MSI, then compiles and verifies the setup.
+          & pwsh -NoProfile -File src-tauri/setup/Build.ps1 -Msi $msi[0].FullName -Output (Join-Path $PWD 'release/Aster-Setup.exe')
+          if ($LASTEXITCODE) { throw "Aster Setup failed ($LASTEXITCODE)." }
+          Get-ChildItem -LiteralPath release | Select-Object Name, Length
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $lines = Get-ChildItem -LiteralPath release -File | Where-Object { $_.Name -ne 'SHA256SUMS.txt' } | Sort-Object Name | ForEach-Object {
+            "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower())  $($_.Name)"
+          }
+          Set-Content -LiteralPath 'release/SHA256SUMS.txt' -Value $lines -Encoding utf8
+          Get-Content -LiteralPath 'release/SHA256SUMS.txt'
+
+      - name: Write the release notes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = "${{ steps.version.outputs.version }}"
+          $notes = @(
+            "Aster $version for Windows.",
+            "",
+            "**Aster-Setup.exe** — the installer: it asks where to put Aster, removes an older Aster on the way, and offers to keep your data when you uninstall.",
+            "",
+            "**The MSI** is the same build for anything that installs from a package. **SHA256SUMS.txt** has the hashes of both.",
+            "",
+            "Run the setup, then start Aster from the Start menu or the desktop."
+          )
+          if ('${{ steps.cemu.outputs.cemu }}' -ne 'present') {
+            $notes += @("", "_This build does not carry the Cemu TV-frame package: Cemu games start the stock emulator._")
+          }
+          Set-Content -LiteralPath 'release/notes.md' -Value $notes -Encoding utf8
+
+      - name: Publish the release
+        # A pull request builds the installer and stops there: its token cannot publish anyway.
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRAFT_INPUT: ${{ inputs.publish }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ steps.version.outputs.tag }}"
+          # Only a run that ticked Publish announces itself; a pushed tag leaves a draft.
+          $draft = $env:DRAFT_INPUT -ne 'true'
+          $kind = if ($draft) { 'Draft' } else { 'Publication' }
+          Write-Output "$kind of $tag"
+          $existing = gh release view $tag --json tagName,isDraft 2>$null
+          if ($existing) {
+            # A run after a tag that already has a release replaces the files rather than failing.
+            gh release upload $tag release/Aster-Setup.exe release/*.msi release/SHA256SUMS.txt --clobber
+            if (!$draft -and ($existing | ConvertFrom-Json).isDraft) {
+              gh release edit $tag --draft=false --title ('Aster ' + $tag.TrimStart('v')) --notes-file release/notes.md
+            }
+          } else {
+            $ghArgs = @('release', 'create', $tag, 'release/Aster-Setup.exe') +
+              @(Get-ChildItem -LiteralPath release -Filter '*.msi' | ForEach-Object { $_.FullName }) +
+              @('release/SHA256SUMS.txt', '--title', ('Aster ' + $tag.TrimStart('v')), '--notes-file', 'release/notes.md')
+            if ($draft) { $ghArgs += '--draft' }
+            gh @ghArgs
+          }
+          if ($LASTEXITCODE) { throw "gh failed ($LASTEXITCODE)." }
+
+      - name: Keep the build as a workflow artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: aster-windows-${{ steps.version.outputs.version }}
+          path: |
+            release/Aster-Setup.exe
+            release/*.msi
+            release/SHA256SUMS.txt
+          if-no-files-found: warn
+          retention-days: 14

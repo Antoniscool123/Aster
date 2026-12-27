@@ -26,6 +26,18 @@ Aster brings together games from Steam, Xbox, Epic Games, GOG, Amazon, EA, Ubiso
 
 Covers, banners, backgrounds, logos and icons are available from SteamGridDB and supported stores.
 
+### Downloads
+
+The Downloads tab adds games without a store: connect [TorBox](https://torbox.app) with your API key on the tab itself, then paste the link to a download you have there — a magnet link, an NZB link, or a direct link to a file. TorBox carries the download; Aster fetches it when it is ready — a big file over four connections at once, the way a browser opens several to the same host, and through a write buffer rather than a write per read — unpacks the archive (`.zip`, `.7z`, `.rar`) into the folder you choose, finds the program inside it and adds the game to your library. Archives already on this PC can be installed the same way, without TorBox, and so can a file on the web: **Install from a link** takes a direct link to an archive or a page that offers one, lists the files it finds, and fetches the one you pick. That path is Aster's own download, for the sites that host their own files — it names no site, searches for nothing, and reads only the page you paste.
+
+A torrent file already on the PC can be added too: **Add a torrent file** opens the browser in your Downloads folder, where the browser saves them, and Aster sends the `.torrent` it finds to TorBox as it is. A magnet link can be pasted from the clipboard with one press, and TorBox is asked whether it already holds the torrent: a cached one is ready to install at once instead of downloading first. With **Install downloads on their own** turned on, every download added from the page is watched to the end, unpacked and added to the library without another press — Aster keeps the list of what to watch, so a download that finishes after a restart is still picked up.
+
+**Browser** is the tab's own page of the web. Set the address it opens at, and it opens itself every time you come to the tab; press a download on a site and the link goes to TorBox instead of the webview's own download — TorBox fetches it, Aster unpacks it into your folder and the game is in your library, the way a pasted link would be. Leaving the tab closes the page; nothing is read out of it, and no site is named or searched for.
+
+The games installed into the chosen folder are listed under the queue, with the same page the delete: **Delete** removes the game's folder and its library entry. Aster only deletes folders it can vouch for — never a drive, never `Windows`, `Program Files` or your own Desktop, Documents or Downloads — and only games it added itself, so store installs are left alone.
+
+Nothing is searched for or suggested in Aster: the page takes the links you give it, and the games that come out of them are files of yours. **7-Zip** unpacks what Windows' own readers cannot; Aster ships a copy, and one you installed is used when the bundled copy is missing.
+
 ### Game details
 
 The game details page combines information about a title with your activity and installation details. Available information varies by game and source.

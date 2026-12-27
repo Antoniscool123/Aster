@@ -273,7 +273,7 @@ export interface Settings {
 
 export type HeroMode = "fit" | "full";
 export type ThemeMode = "dark" | "light";
-export type BuiltinTab = "home" | "tonight" | "apps" | "library" | "emulation" | "steam" | "gamepass" | "xboxstore" | "music" | "spotify" | "youtubeMusic" | "streaming" | "news" | "discord" | "settings";
+export type BuiltinTab = "home" | "tonight" | "apps" | "library" | "emulation" | "downloads" | "steam" | "gamepass" | "xboxstore" | "music" | "spotify" | "youtubeMusic" | "streaming" | "news" | "discord" | "settings";
 export type TabRuleKind = "title" | "source" | "installed" | "favorite" | "played" | "unplayed" | "tag" | "folder" | "minutes" | "size";
 export type TabRule = { kind: TabRuleKind; value?: string; exclude?: boolean };
 export type CustomTab = { id: string; name: string; hidden?: boolean; match: "all" | "any"; rules: TabRule[] };
@@ -386,6 +386,10 @@ export interface AsterSettings {
   musicFolders?: MusicFolder[];
   /** The folder of the last Epic, GOG or Amazon install: the install dialog suggests it again. */
   installFolder?: string;
+  /** Downloads that finish are unpacked and added to the library without a press. */
+  autoInstallDownloads?: boolean;
+  /** The page the Browser page opens by itself; what a download pressed there goes through. */
+  browserStartPage?: string;
   artistImageSearch?: boolean;
   musicAppMix?: boolean;
   musicMixChannels?: 6 | 8;
