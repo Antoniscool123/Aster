@@ -11,7 +11,8 @@ use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 const LABEL: &str = "youtube-proof";
 const PAGE: &str = "https://www.youtube.com/robots.txt";
-const SCRIPT: &str = include_str!("youtube_proof.js");
+/// Copied out of the crate by build.rs: an empty script means this build has no proof to make.
+const SCRIPT: &str = include_str!(concat!(env!("OUT_DIR"), "/youtube_proof.js"));
 /// Used when the integrity token gives no lifetime, and as a ceiling when it gives a longer one.
 const LONGEST: Duration = Duration::from_secs(6 * 3600);
 const IDLE: Duration = Duration::from_secs(10 * 60);
@@ -52,6 +53,8 @@ fn token_from(value: &Value) -> Option<String> {
 }
 
 pub(super) async fn tokens(app: &AppHandle, video_id: &str) -> Option<Proof> {
+    // A build without the script has no page to run: the caller takes its usual route instead.
+    if SCRIPT.is_empty() { return None; }
     let mut slot = SESSION.lock().await;
     for _ in 0..2 {
         let fresh = ensure(app, &mut slot).await?;
@@ -103,7 +106,7 @@ pub(super) fn ready(app: &AppHandle) -> bool {
 
 /// Builds the page in the background if there is none, so the proof is ready by the time it is needed.
 pub(super) fn warm(app: &AppHandle) {
-    if WARMING.swap(true, Ordering::SeqCst) { return; }
+    if SCRIPT.is_empty() || WARMING.swap(true, Ordering::SeqCst) { return; }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut slot = SESSION.lock().await;

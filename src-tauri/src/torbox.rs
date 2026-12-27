@@ -187,7 +187,9 @@ impl Kind {
 
 fn saved_key(app: &AppHandle) -> String {
     let state = app.state::<AppState>();
-    state.user.lock().unwrap().accounts.torbox_key.trim().to_owned()
+    // The guard is dropped before the state it borrows from, so the key comes out first.
+    let key = state.user.lock().unwrap().accounts.torbox_key.trim().to_owned();
+    key
 }
 
 fn store_key(app: &AppHandle, key: &str) -> Result<(), String> {
@@ -1304,7 +1306,8 @@ fn unpack_seven_zip(archive: &Path, output: &Path, stop: &AtomicBool) -> Result<
     reader
         .for_each_entries(|entry, input| {
             if stop.load(Ordering::Acquire) {
-                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, CANCELLED));
+                // The reader speaks its own error type; the message is replaced below either way.
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, CANCELLED).into());
             }
             let relative = Path::new(entry.name()).to_path_buf();
             if !plain_relative(&relative) || entry.is_anti_item() {
