@@ -41,7 +41,17 @@ export type InstallJob = {
 export type InstallRequest = { kind: TorboxKind; id: number; fileId?: number | null; name: string; folder: string };
 
 /** How often the page reads the TorBox queue again while it is open. */
+/** What TorBox answered when a link was added; `cached` is null when it could not be known. */
+export type TorboxAdded = { id: number; hash: string; cached: boolean | null };
+
 export const QUEUE_REFRESH_MS = 5000;
+/** The queue is read this often while installs finish on their own, page open or not. */
+export const WATCH_REFRESH_MS = 20_000;
+
+/** A download is known across restarts by its kind and TorBox's id for it. */
+export function watchKey(kind: TorboxKind, id: number): string {
+  return `${kind}:${id}`;
+}
 
 /** Which of TorBox's three lists a pasted link belongs to, or nothing when it isn't one. */
 export function kindOfSource(source: string): TorboxKind | null {

@@ -13,9 +13,10 @@ import { openGameDetails, rescan, toast, useStore } from "../store";
 import {
   entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
   sortEntries, torboxAccount, torboxAdd, torboxConnect, torboxDownloads, torboxForget, torboxInstall,
-  torboxInstallArchive, torboxJobs, torboxRemove, torboxCancel, watchTorboxJobs,
+  torboxInstallArchive, torboxJobs, torboxRemove, torboxCancel, watchKey, watchTorboxJobs, WATCH_REFRESH_MS,
   type InstallJob, type TorboxAccount, type TorboxEntry, type TorboxKind,
 } from "../torbox";
+import { unwatchDownload, watchDownload, watchedDownloads } from "../torboxWatch";
 import type { Listing, PickEntry } from "../types";
 import { size, speedText, timeLeft } from "../util";
 import "./downloads.css";
@@ -25,6 +26,7 @@ const ARCHIVE = /\.(zip|7z|rar|r\d\d|\d{3}|tar|gz|tgz|bz2|xz|cab|iso)$/i;
 type Row =
   | { key: string; kind: "account" }
   | { key: string; kind: "destination" }
+  | { key: string; kind: "auto" }
   | { key: string; kind: "add" }
   | { key: string; kind: "archive" }
   | { key: string; kind: "refresh" }
@@ -171,6 +173,18 @@ export function Downloads({ active }: { active: boolean }) {
   const [picker, setPicker] = useState<{ mode: "folder" | "archive"; pending?: TorboxEntry } | null>(null);
   const [confirming, setConfirming] = useState<{ kind: "remove"; entry: TorboxEntry } | { kind: "forget" } | null>(null);
   const list = useRef<HTMLDivElement>(null);
+  const autoInstall = useStore((state) => state.settings?.aster?.autoInstallDownloads === true);
+  /** The downloads that finish into the library on their own, and the presses that started them. */
+  const watched = useRef<string[]>(watchedDownloads());
+  const pending = useRef(new Set<string>());
+  const installing = useRef(new Map<number, string>());
+  const [watching, setWatching] = useState(watched.current.length);
+  const settle = (keys: string[]) => { watched.current = keys; setWatching(keys.length); };
+  const autoRef = useRef(autoInstall);
+  autoRef.current = autoInstall;
+  const destinationRef = useRef(destination);
+  destinationRef.current = destination;
+  const installRef = useRef<(entry: TorboxEntry, folder: string, key: string) => Promise<void>>(async () => {});
 
   useEffect(() => { setDestination(savedFolder); }, [savedFolder]);
 
@@ -184,20 +198,28 @@ export function Downloads({ active }: { active: boolean }) {
 
   const linked = account?.linked === true;
 
-  // The queue, read again while the page is open: TorBox does the downloading, not Aster.
+  // The queue, read again while the page is open — and, when installs finish on their own, while
+  // Aster runs: TorBox does the downloading, not Aster, so there is nothing else to watch.
   useEffect(() => {
-    if (!active || !linked) return;
+    if (!linked) return;
+    if (!active && !autoInstall) return;
     let live = true;
     let timer = 0;
     const read = () => {
       torboxDownloads()
-        .then((found) => { if (live) { setEntries(sortEntries(found)); setQueueError(null); } })
+        .then((found) => {
+          if (!live) return;
+          const sorted = sortEntries(found);
+          setEntries(sorted);
+          setQueueError(null);
+          if (autoRef.current) installFinished(sorted);
+        })
         .catch((error) => { if (live) { setEntries((previous) => previous ?? []); setQueueError(errorText(error)); } })
-        .finally(() => { if (live) timer = window.setTimeout(read, QUEUE_REFRESH_MS); });
+        .finally(() => { if (live) timer = window.setTimeout(read, active ? QUEUE_REFRESH_MS : WATCH_REFRESH_MS); });
     };
     void read();
     return () => { live = false; window.clearTimeout(timer); };
-  }, [active, linked]);
+  }, [active, linked, autoInstall]);
 
   // Every install, as it moves: the library is read again when a game arrives.
   useEffect(() => watchTorboxJobs((job) => {
@@ -206,6 +228,19 @@ export function Downloads({ active }: { active: boolean }) {
       return found ? previous.map((entry) => (entry.id === job.id ? job : entry)) : [...previous, job];
     });
   }), []);
+
+  // An install that ends stops the watching: a game is added once, and a failure is not retried behind
+  // the player's back (the failed row is there to press again).
+  useEffect(() => {
+    for (const job of jobs) {
+      if (jobRunning(job)) continue;
+      const key = installing.current.get(job.id);
+      if (!key) continue;
+      installing.current.delete(job.id);
+      pending.current.delete(key);
+      if (watched.current.includes(key)) settle(unwatchDownload(key));
+    }
+  }, [jobs]);
 
   useEffect(() => {
     const done = jobs.filter((job) => job.phase === "done" && job.game);
@@ -220,7 +255,13 @@ export function Downloads({ active }: { active: boolean }) {
   const rows: Row[] = useMemo(() => {
     const list: Row[] = [{ key: "account", kind: "account" }];
     if (account?.linked) {
-      list.push({ key: "destination", kind: "destination" }, { key: "add", kind: "add" }, { key: "archive", kind: "archive" }, { key: "refresh", kind: "refresh" });
+      list.push(
+        { key: "destination", kind: "destination" },
+        { key: "auto", kind: "auto" },
+        { key: "add", kind: "add" },
+        { key: "archive", kind: "archive" },
+        { key: "refresh", kind: "refresh" },
+      );
       for (const entry of entries ?? []) list.push({ key: `entry:${entry.kind}:${entry.id}`, kind: "entry", entry });
       for (const job of jobs) list.push({ key: `job:${job.id}`, kind: "job", job });
     }
@@ -235,11 +276,42 @@ export function Downloads({ active }: { active: boolean }) {
     void patchAster({ installFolder: folder }).catch((error) => toast(errorText(error), "warn"));
   };
 
-  const install = (entry: TorboxEntry, folder: string) => {
+  /** Unpacks one download into the folder and adds the game; a `key` marks an install that ran itself. */
+  const install = (entry: TorboxEntry, folder: string, key?: string) => {
     const name = folderName(entry.name) || t("Game");
-    torboxInstall({ kind: entry.kind as TorboxKind, id: entry.id, name, folder })
-      .then((job) => setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]))
-      .catch((error) => toast(errorText(error), "warn"));
+    return torboxInstall({ kind: entry.kind as TorboxKind, id: entry.id, name, folder })
+      .then((job) => {
+        setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]);
+        if (!key) return;
+        installing.current.set(job.id, key);
+        toast(t("{name} finished downloading — installing it", { name }), "good");
+      })
+      .catch((error) => {
+        toast(errorText(error), "warn");
+        // A watched download that cannot be installed is not tried again on the next read.
+        if (key) { pending.current.delete(key); settle(unwatchDownload(key)); }
+      });
+  };
+  installRef.current = install;
+
+  /** Installs the watched downloads TorBox has finished, without a press. */
+  const installFinished = (found: TorboxEntry[]) => {
+    const folder = destinationRef.current;
+    if (!folder || !watched.current.length) return;
+    for (const entry of found) {
+      if (!entry.ready) continue;
+      const key = watchKey(entry.kind, entry.id);
+      if (!watched.current.includes(key) || pending.current.has(key)) continue;
+      pending.current.add(key);
+      void installRef.current(entry, folder, key);
+    }
+  };
+
+  /** One press: whatever link is on the clipboard becomes a download in TorBox. */
+  const pasteLink = async () => {
+    const text = (await api.readClipboard().catch(() => "")).trim();
+    if (!text) return toast(t("The clipboard is empty"), "warn");
+    submitSource(text);
   };
 
   const refresh = () => {
@@ -255,13 +327,22 @@ export function Downloads({ active }: { active: boolean }) {
       return;
     }
     if (row.kind === "destination") return setPicker({ mode: "folder" });
+    if (row.kind === "auto") {
+      const next = !autoInstall;
+      void patchAster({ autoInstallDownloads: next }).catch((error) => toast(errorText(error), "warn"));
+      if (next && !destination) {
+        toast(t("Choose where the games go first"), "info");
+        return setPicker({ mode: "folder" });
+      }
+      return toast(next ? t("Finished downloads are installed for you") : t("Downloads are installed only when you ask"));
+    }
     if (row.kind === "add") return setTyping(true);
     if (row.kind === "archive") return setPicker({ mode: "archive" });
     if (row.kind === "refresh") return refresh();
     if (row.kind === "entry") {
       if (!row.entry.ready) return toast(t("TorBox is still getting this one"), "info");
       if (!destination) return setPicker({ mode: "folder", pending: row.entry });
-      return install(row.entry, destination);
+      return void install(row.entry, destination);
     }
     if (row.kind === "job") {
       if (jobRunning(row.job)) {
@@ -279,12 +360,14 @@ export function Downloads({ active }: { active: boolean }) {
     if (action === "up") return at > 0 ? setIndex(at - 1) : "edge";
     if (action === "down") return at < rows.length - 1 ? setIndex(at + 1) : "edge";
     if (action === "a" && rows[at]) return activate(rows[at]);
+    if (action === "x" && rows[at]?.kind === "add") return void pasteLink();
     if (action === "x" && rows[at]?.kind === "entry") return setConfirming({ kind: "remove", entry: (rows[at] as { entry: TorboxEntry }).entry });
     if (action === "x" && rows[at]?.kind === "job") return activate(rows[at]!);
     if (action === "y") return refresh();
     return false;
   }, Layer.view, active && !busy);
   const hints: Hint[] = [["a", t("Select")]];
+  if (rows[at]?.kind === "add") hints.push(["x", t("Paste from clipboard")]);
   if (rows[at]?.kind === "entry") hints.push(["x", t("Remove")]);
   if (linked) hints.push(["y", t("Refresh")]);
   useHints(hints, Layer.view, active && !busy);
@@ -297,7 +380,12 @@ export function Downloads({ active }: { active: boolean }) {
     if (!kind) return toast(t("Paste a magnet link, an NZB link or a link to a file"), "warn");
     const name = nameOfSource(source);
     torboxAdd(kind, source, name || undefined)
-      .then(() => { toast(t("Added to TorBox"), "good"); refresh(); })
+      .then((added) => {
+        toast(added.cached === true ? t("TorBox already had this one — it is ready now") : t("Added to TorBox"), "good");
+        // Watched only when the player asked for installs to run themselves.
+        if (autoInstall && added.id) settle(watchDownload(kind, added.id));
+        refresh();
+      })
       .catch((error) => toast(errorText(error), "warn"));
   };
 
@@ -324,6 +412,14 @@ export function Downloads({ active }: { active: boolean }) {
             <AsterIcon name="folder" />
             <span className="downloads-row-title">{t("Where games go")}</span>
             <span className="downloads-row-detail">{destination || t("Choose folder")}</span>
+          </button>;
+        }
+        if (row.kind === "auto") {
+          return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); activate(row); }}>
+            <AsterIcon name={autoInstall ? "check" : "restore"} />
+            <span className="downloads-row-title">{t("Install downloads on their own")}</span>
+            <span className="downloads-row-detail">{autoInstall ? t("On") : t("Off")}{autoInstall && watching > 0 ? ` · ${watching}` : ""}</span>
           </button>;
         }
         if (row.kind === "add" || row.kind === "archive" || row.kind === "refresh") {

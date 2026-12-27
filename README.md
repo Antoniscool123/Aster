@@ -30,6 +30,8 @@ Covers, banners, backgrounds, logos and icons are available from SteamGridDB and
 
 The Downloads tab adds games without a store: connect [TorBox](https://torbox.app) with your API key on the tab itself, then paste the link to a download you have there — a magnet link, an NZB link, or a direct link to a file. TorBox carries the download; Aster fetches it when it is ready, unpacks the archive (`.zip`, `.7z`, `.rar`) into the folder you choose, finds the program inside it and adds the game to your library. Archives already on this PC can be installed the same way, without TorBox.
 
+A magnet link can be pasted from the clipboard with one press, and TorBox is asked whether it already holds the torrent: a cached one is ready to install at once instead of downloading first. With **Install downloads on their own** turned on, every download added from the page is watched to the end, unpacked and added to the library without another press — Aster keeps the list of what to watch, so a download that finishes after a restart is still picked up.
+
 Nothing is searched for or suggested in Aster: the page takes the links you give it, and the games that come out of them are files of yours. **7-Zip** unpacks what Windows' own readers cannot; Aster ships a copy, and one you installed is used when the bundled copy is missing.
 
 ### Game details

@@ -2,7 +2,7 @@ import { isTauri } from "./api";
 import { invoke } from "./asterApi";
 import {
   kindOfSource, nameOfSource,
-  type InstallJob, type InstallRequest, type TorboxAccount, type TorboxEntry, type TorboxKind,
+  type InstallJob, type InstallRequest, type TorboxAccount, type TorboxAdded, type TorboxEntry, type TorboxKind,
 } from "./downloads";
 
 export * from "./downloads";
@@ -23,8 +23,8 @@ export const torboxForget = () => (isTauri ? invoke<void>("torbox_forget") : moc
 
 export const torboxDownloads = () => (isTauri ? invoke<TorboxEntry[]>("torbox_downloads") : Promise.resolve(mockEntries()));
 
-export const torboxAdd = (kind: TorboxKind, source: string, name?: string) =>
-  isTauri ? invoke<void>("torbox_add", { kind, source, name: name ?? null }) : mockAdd(source);
+export const torboxAdd = (kind: TorboxKind, source: string, name?: string): Promise<TorboxAdded> =>
+  isTauri ? invoke<TorboxAdded>("torbox_add", { kind, source, name: name ?? null }) : mockAdd(source);
 
 export const torboxRemove = (kind: TorboxKind, id: number) =>
   isTauri ? invoke<void>("torbox_remove", { kind, id }) : mockRemove(id);
@@ -63,6 +63,7 @@ const mockListeners = new Set<(job: InstallJob) => void>();
 let mockJobs: InstallJob[] = [];
 let mockLinked = false;
 let mockNext = 1;
+let mockAdds = 0;
 let mockEntriesLoaded = false;
 
 function mockAccount(): TorboxAccount {
@@ -95,12 +96,18 @@ function mockEntries(): TorboxEntry[] {
   }));
 }
 
-function mockAdd(source: string) {
+function mockAdd(source: string): Promise<TorboxAdded> {
   const kind = kindOfSource(source);
   if (!kind) return Promise.reject("Paste a magnet link, an NZB link or a link to a file");
-  if (!mockEntriesLoaded) return Promise.resolve();
-  SAMPLE.unshift([kind, 4030 + SAMPLE.length, nameOfSource(source) || "New download", 1_500_000_000, false]);
-  return Promise.resolve();
+  const id = 4030 + SAMPLE.length;
+  if (mockEntriesLoaded) {
+    const row: [TorboxKind, number, string, number, boolean] = [kind, id, nameOfSource(source) || "New download", 1_500_000_000, false];
+    SAMPLE.unshift(row);
+    // In the browser the download finishes by itself, so the rest of the page can be seen working.
+    window.setTimeout(() => { row[4] = true; }, 15_000);
+  }
+  mockAdds += 1;
+  return Promise.resolve({ id, hash: "", cached: mockAdds % 2 === 1 });
 }
 
 function mockRemove(id: number) {

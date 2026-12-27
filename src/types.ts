@@ -386,6 +386,8 @@ export interface AsterSettings {
   musicFolders?: MusicFolder[];
   /** The folder of the last Epic, GOG or Amazon install: the install dialog suggests it again. */
   installFolder?: string;
+  /** Downloads that finish are unpacked and added to the library without a press. */
+  autoInstallDownloads?: boolean;
   artistImageSearch?: boolean;
   musicAppMix?: boolean;
   musicMixChannels?: 6 | 8;

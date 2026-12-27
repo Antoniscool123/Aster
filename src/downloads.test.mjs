@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, sortEntries,
+  entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, sortEntries, watchKey,
 } from "./downloads.ts";
 
 const entry = (overrides = {}) => ({
@@ -71,4 +71,11 @@ test("what is ready comes first, the newest of them first", () => {
     entry({ id: 5, name: "ready new", ready: true }),
   ]);
   assert.deepEqual(sorted.map((row) => row.name), ["ready new", "ready old", "downloading newer", "downloading"]);
+});
+
+test("a download is known by its kind and TorBox's id for it", () => {
+  // Two lists can hand out the same number, so the kind is part of the name.
+  assert.equal(watchKey("torrent", 12), "torrent:12");
+  assert.equal(watchKey("usenet", 12), "usenet:12");
+  assert.notEqual(watchKey("torrent", 12), watchKey("link", 12));
 });

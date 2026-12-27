@@ -443,8 +443,75 @@ async fn download_link(http: &reqwest::Client, key: &str, kind: Kind, id: u64, f
     }
 }
 
+/// What TorBox answered when a link was added: the item it made, the hash it is known by, and
+/// whether it was already cached there — a cached one needs no download before the install.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Added {
+    pub id: u64,
+    pub hash: String,
+    pub cached: Option<bool>,
+}
+
+/// The info hash a magnet link names, which is what TorBox's cache check takes.
+fn magnet_hash(source: &str) -> String {
+    const MARK: &str = "urn:btih:";
+    let lower = source.to_ascii_lowercase();
+    let Some(start) = lower.find(MARK) else {
+        return String::new();
+    };
+    source[start + MARK.len()..]
+        .split(['&', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+/// TorBox answers with the torrents it already holds; an empty answer means it downloads first.
+fn cached_from(data: &Value, hash: &str) -> Option<bool> {
+    fn named(item: &Value, hash: &str) -> bool {
+        item.get("hash")
+            .and_then(Value::as_str)
+            .is_some_and(|found| found.eq_ignore_ascii_case(hash))
+    }
+    match data {
+        Value::Null => Some(false),
+        Value::Bool(found) => Some(*found),
+        Value::Array(items) => Some(items.iter().any(|item| named(item, hash) || flag(item.get("cached")))),
+        Value::Object(map) => Some(map.keys().any(|key| key.eq_ignore_ascii_case(hash)) || flag(map.get("cached"))),
+        _ => None,
+    }
+}
+
+async fn cached(http: &reqwest::Client, key: &str, hash: &str) -> Option<bool> {
+    if hash.len() != 40 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let query = [
+        ("hash", hash.to_owned()),
+        ("format", "list".to_owned()),
+        ("list_files", "false".to_owned()),
+    ];
+    let data = call(http.get(format!("{API}/torrents/checkcached?{}", form_body(&query))).bearer_auth(key))
+        .await
+        .ok()?;
+    cached_from(&data, hash)
+}
+
+/// Reads the item TorBox made out of its answer; TorBox names the id after the kind of download.
+fn added_of(data: &Value, hash: String) -> Added {
+    let id = ["torrent_id", "usenetdownload_id", "usenet_id", "webdownload_id", "web_id", "queued_id", "id"]
+        .iter()
+        .map(|name| number(data.get(*name)))
+        .find(|id| *id > 0)
+        .unwrap_or(0);
+    let hash = text(data.get("hash")).filter(|found| !found.trim().is_empty()).unwrap_or(hash);
+    Added { id, hash, cached: None }
+}
+
 #[tauri::command]
-pub async fn torbox_add(app: AppHandle, kind: String, source: String, name: Option<String>) -> Result<(), String> {
+pub async fn torbox_add(app: AppHandle, kind: String, source: String, name: Option<String>) -> Result<Added, String> {
     let key = saved_key(&app);
     if key.is_empty() {
         return Err(NO_KEY.into());
@@ -465,8 +532,14 @@ pub async fn torbox_add(app: AppHandle, kind: String, source: String, name: Opti
     if let Some(name) = name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty() && name.chars().count() <= 120) {
         form.push(("name", name));
     }
-    call(post_form(&http()?, &key, kind.create(), &form)).await?;
-    Ok(())
+    let http = http()?;
+    let data = call(post_form(&http, &key, kind.create(), &form)).await?;
+    let mut added = added_of(&data, magnet_hash(&source));
+    // Only a torrent has an info hash TorBox can look up; the others start downloading regardless.
+    if kind == Kind::Torrent {
+        added.cached = cached(&http, &key, &added.hash).await;
+    }
+    Ok(added)
 }
 
 /// Removes a download from the TorBox account, files included.
@@ -1285,5 +1358,43 @@ mod tests {
         assert_eq!(file_name("https://cdn.torbox.app/abc123/Game.rar", "Fallback"), "Game.rar");
         assert_eq!(file_name("https://cdn.torbox.app/x?token=1&filename=Space%20Game.zip", "Fallback"), "Space Game.zip");
         assert_eq!(file_name("https://cdn.torbox.app/abc123", "Fallback"), "abc123");
+    }
+
+    #[test]
+    fn a_magnet_names_the_hash_a_cache_check_takes() {
+        let hash = "aabbccddeeff00112233445566778899aabbccdd";
+        assert_eq!(magnet_hash(&format!("magnet:?xt=urn:btih:{hash}&dn=Some%20Game")), hash);
+        assert_eq!(magnet_hash(&format!("MAGNET:?XT=URN:BTIH:{}", hash.to_uppercase())), hash);
+        assert_eq!(magnet_hash(hash), "");
+        assert_eq!(magnet_hash("https://example.test/a.nzb"), "");
+    }
+
+    #[test]
+    fn a_cached_answer_says_whether_torbox_already_holds_it() {
+        let hash = "aabbccddeeff00112233445566778899aabbccdd";
+        let held: Value = serde_json::from_str(&format!(r#"{{"data":[{{"hash":"{hash}","files":[]}}]}}"#)).unwrap();
+        let missing: Value = serde_json::from_str(r#"{"data":[]}"#).unwrap();
+        let nothing: Value = serde_json::from_str(r#"{"data":null}"#).unwrap();
+        let keyed: Value = serde_json::from_str(&format!(r#"{{"data":{{"{hash}":{{}}}}}}"#)).unwrap();
+        assert_eq!(cached_from(&held["data"], hash), Some(true));
+        assert_eq!(cached_from(&missing["data"], hash), Some(false));
+        assert_eq!(cached_from(&nothing["data"], hash), Some(false));
+        assert_eq!(cached_from(&keyed["data"], hash), Some(true));
+        // Another hash being cached says nothing about ours.
+        assert_eq!(cached_from(&held["data"], "1111111111111111111111111111111111111111"), Some(false));
+    }
+
+    #[test]
+    fn adding_a_download_reads_the_id_torbox_gave_it() {
+        let magnet: Value = serde_json::from_str(r#"{"torrent_id":412,"queued_id":null,"hash":"abc"}"#).unwrap();
+        let added = added_of(&magnet, String::new());
+        assert_eq!(added.id, 412);
+        assert_eq!(added.hash, "abc");
+        assert_eq!(added.cached, None);
+
+        let usenet: Value = serde_json::from_str(r#"{"usenetdownload_id":"77"}"#).unwrap();
+        assert_eq!(added_of(&usenet, "kept".into()).id, 77);
+        // TorBox said nothing useful: the magnet's own hash is kept, and no id means no tracking.
+        assert_eq!(added_of(&Value::Null, "kept".into()), Added { id: 0, hash: "kept".into(), cached: None });
     }
 }

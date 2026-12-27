@@ -52,6 +52,14 @@ const entries = [
   ["The download and its files are deleted from your TorBox account.", "Il download e i suoi file vengono eliminati dal tuo account TorBox.", "Le téléchargement et ses fichiers sont supprimés de votre compte TorBox.", "Der Download und seine Dateien werden aus deinem TorBox-Konto gelöscht.", "La descarga y sus archivos se eliminan de tu cuenta de TorBox.", "Загрузка и её файлы удаляются из вашего аккаунта TorBox."],
   ["Game", "Gioco", "Jeu", "Spiel", "Juego", "Игра"],
   ["{name} is in your library", "{name} è nella tua libreria", "{name} est dans votre bibliothèque", "{name} ist in deiner Bibliothek", "{name} está en tu biblioteca", "{name} в вашей библиотеке"],
+  ["Paste from clipboard", "Incolla dagli appunti", "Coller depuis le presse-papiers", "Aus der Zwischenablage einfügen", "Pegar del portapapeles", "Вставить из буфера обмена"],
+  ["The clipboard is empty", "Gli appunti sono vuoti", "Le presse-papiers est vide", "Die Zwischenablage ist leer", "El portapapeles está vacío", "Буфер обмена пуст"],
+  ["TorBox already had this one — it is ready now", "TorBox lo aveva già — ora è pronto", "TorBox l'avait déjà — c'est prêt", "TorBox hatte es schon — es ist jetzt bereit", "TorBox ya lo tenía — ahora está listo", "У TorBox это уже было — готово сразу"],
+  ["Install downloads on their own", "Installa i download da solo", "Installer les téléchargements tout seul", "Downloads von selbst installieren", "Instalar las descargas por su cuenta", "Устанавливать загрузки автоматически"],
+  ["Finished downloads are installed for you", "I download finiti vengono installati da soli", "Les téléchargements terminés s'installent tout seuls", "Fertige Downloads werden von selbst installiert", "Las descargas terminadas se instalan solas", "Готовые загрузки устанавливаются сами"],
+  ["Downloads are installed only when you ask", "I download vengono installati solo quando lo chiedi", "Les téléchargements ne s'installent que sur demande", "Downloads werden nur auf Wunsch installiert", "Las descargas se instalan solo cuando lo pides", "Загрузки устанавливаются только по запросу"],
+  ["{name} finished downloading — installing it", "{name} ha finito di scaricare — lo installo", "{name} est téléchargé — installation", "{name} ist fertig geladen — wird installiert", "{name} ha terminado de descargarse — instalando", "{name} загружено — устанавливаю"],
+  ["Choose where the games go first", "Scegli prima dove vanno i giochi", "Choisissez d'abord où vont les jeux", "Wähle zuerst, wohin die Spiele kommen", "Elige primero dónde van los juegos", "Сначала выберите, куда ставить игры"],
 ];
 
 export const downloadsStrings: Record<string, Catalog> = Object.fromEntries(
