@@ -217,10 +217,15 @@ fn http() -> Result<reqwest::Client, String> {
 
 /// Downloads get their own client: a game is gigabytes and an hour on a slow line, so there is no
 /// whole-request limit here at all — only the connect timeout, and the stall limit `fetch` keeps.
+/// A file is fetched over several connections at once, so this asks for HTTP/1.1: over HTTP/2 the
+/// pieces would be streams of one connection, and a host that limits each connection would leave
+/// the download as slow as a single stream.
 fn http_download() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .user_agent(concat!("Aster/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(20))
+        .http1_only()
+        .pool_max_idle_per_host(PIECES + 2)
         .build()
         .map_err(|_| UNREACHABLE.to_owned())
 }
@@ -1181,12 +1186,81 @@ fn file_name(url: &str, fallback: &str) -> String {
 const STALL: Duration = Duration::from_secs(60);
 const ATTEMPTS: u32 = 4;
 
+/// A browser opens several connections to the same host, and a host that limits each one of them
+/// leaves a single stream at a fraction of the line. A file worth splitting is fetched over this
+/// many, and the pieces are joined in order.
+const PIECES: usize = 4;
+/// Below this the extra connections are handshakes for nothing.
+const PIECE_MIN: u64 = 8 * 1024 * 1024;
+/// Reads arrive in small chunks: a write per chunk is what held the old download back.
+const WRITE_BUFFER: usize = 2 * 1024 * 1024;
+
+/// The whole size of the file, from the `bytes 0-0/1234` a range answer carries.
+fn total_of(content_range: &str) -> Option<u64> {
+    content_range.rsplit('/').next()?.trim().parse().ok()
+}
+
+/// Where each piece of a file of `total` bytes begins and where it ends, in order, covering the
+/// file exactly once: the last piece takes what the division leaves over.
+fn piece_ranges(total: u64, count: usize) -> Vec<(u64, u64)> {
+    if total == 0 || count == 0 {
+        return Vec::new();
+    }
+    let count = (count as u64).min(total) as usize;
+    let each = total.div_ceil(count as u64);
+    (0..count as u64)
+        .map(|index| (index * each, ((index + 1) * each).min(total)))
+        .filter(|(start, end)| end > start)
+        .collect()
+}
+
+/// A piece is written beside the file it belongs to, so each keeps its own place if Aster stops.
+fn piece_path(target: &Path, index: usize) -> PathBuf {
+    let mut name = target
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("download"));
+    name.push(format!(".aster{index}"));
+    target.with_file_name(name)
+}
+
+/// What the host says the file is: its length, when it will hand out a range of it at all.
+async fn probe(http: &reqwest::Client, url: &str) -> Option<u64> {
+    let response = http
+        .get(url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .send()
+        .await
+        .ok()?;
+    if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let header = response.headers().get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+    total_of(header)
+}
+
 async fn fetch(app: &AppHandle, id: u64, url: &str, target: &Path, cancel: &AtomicBool) -> Result<u64, String> {
-    use futures::StreamExt;
     let http = http_download()?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|_| "Aster cannot write to its own folder")?;
     }
+    // Pieces over their own connections, when the host hands out ranges and nothing is here yet.
+    // A file already part-written is finished the way it was started, from where it stopped.
+    let written = tokio::fs::metadata(target).await.map(|meta| meta.len()).unwrap_or(0);
+    if written == 0 {
+        if let Some(total) = probe(&http, url).await {
+            if total >= PIECE_MIN && piece_ranges(total, PIECES).len() > 1 {
+                return fetch_pieces(app, &http, id, url, target, total, cancel).await;
+            }
+        }
+    }
+    fetch_single(app, &http, id, url, target, cancel).await
+}
+
+/// One stream, resumed where it stopped: the way a file too small to split is fetched, and the way
+/// a download this version already started is finished.
+async fn fetch_single(app: &AppHandle, http: &reqwest::Client, id: u64, url: &str, target: &Path, cancel: &AtomicBool) -> Result<u64, String> {
+    use futures::StreamExt;
     let mut received = 0u64;
     let mut total = 0u64;
     for attempt in 1..=ATTEMPTS {
@@ -1219,7 +1293,7 @@ async fn fetch(app: &AppHandle, id: u64, url: &str, target: &Path, cancel: &Atom
             received = 0;
         }
         total = received + response.content_length().unwrap_or(0);
-        let mut file = tokio::fs::OpenOptions::new()
+        let file = tokio::fs::OpenOptions::new()
             .write(true)
             .create(true)
             .append(resumed)
@@ -1228,11 +1302,12 @@ async fn fetch(app: &AppHandle, id: u64, url: &str, target: &Path, cancel: &Atom
             .await
             .map_err(|_| "Aster cannot write to its own folder")?;
         change(app, id, Some(PHASE_DOWNLOAD), Some(received), Some(total));
+        let mut sink = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
         let mut stream = response.bytes_stream();
         let mut announced = Instant::now();
         loop {
             if cancel.load(Ordering::Acquire) {
-                drop(file);
+                drop(sink);
                 let _ = fs::remove_file(target);
                 return Err(CANCELLED.into());
             }
@@ -1240,7 +1315,7 @@ async fn fetch(app: &AppHandle, id: u64, url: &str, target: &Path, cancel: &Atom
             // stream that errors, since what arrived is kept either way.
             match tokio::time::timeout(STALL, stream.next()).await {
                 Ok(Some(Ok(chunk))) => {
-                    file.write_all(&chunk).await.map_err(|_| "Aster cannot write to its own folder")?;
+                    sink.write_all(&chunk).await.map_err(|_| "Aster cannot write to its own folder")?;
                     received += chunk.len() as u64;
                     if announced.elapsed() >= Duration::from_millis(250) {
                         change(app, id, Some(PHASE_DOWNLOAD), Some(received), Some(total));
@@ -1250,8 +1325,8 @@ async fn fetch(app: &AppHandle, id: u64, url: &str, target: &Path, cancel: &Atom
                 _ => break,
             }
         }
-        file.flush().await.map_err(|_| "Aster cannot write to its own folder")?;
-        drop(file);
+        sink.flush().await.map_err(|_| "Aster cannot write to its own folder")?;
+        drop(sink);
         if total == 0 || received >= total {
             return Ok(received);
         }
@@ -1260,6 +1335,154 @@ async fn fetch(app: &AppHandle, id: u64, url: &str, target: &Path, cancel: &Atom
         }
     }
     Err(INTERRUPTED.into())
+}
+
+/// The pieces over their own connections, all of them at once, and then the file itself.
+async fn fetch_pieces(app: &AppHandle, http: &reqwest::Client, id: u64, url: &str, target: &Path, total: u64, cancel: &AtomicBool) -> Result<u64, String> {
+    use futures::future::join_all;
+    let ranges = piece_ranges(total, PIECES);
+    let done = AtomicU64::new(0);
+    change(app, id, Some(PHASE_DOWNLOAD), Some(0), Some(total));
+    let work = join_all(ranges.iter().enumerate().map(|(index, (start, end))| {
+        let path = piece_path(target, index);
+        let done = &done;
+        async move { fetch_piece(http, url, &path, *start, *end, done, cancel).await }
+    }));
+    tokio::pin!(work);
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut work => break outcome,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                change(app, id, Some(PHASE_DOWNLOAD), Some(done.load(Ordering::Relaxed)), Some(total));
+            }
+        }
+    };
+    if outcome.iter().any(|answer| answer.is_err()) {
+        for index in 0..ranges.len() {
+            let _ = fs::remove_file(piece_path(target, index));
+        }
+        if cancel.load(Ordering::Acquire) {
+            // A press on stop leaves nothing behind to resume from.
+            let _ = fs::remove_file(target);
+            return Err(CANCELLED.into());
+        }
+        // A host that will not hand out its ranges, or nothing at all: the single stream, which is
+        // also the way a file on a slow line gets going.
+        return fetch_single(app, http, id, url, target, cancel).await;
+    }
+    assemble(target, ranges.len()).await
+}
+
+/// One connection's share, written at the start of its own piece: what an earlier try left there is
+/// where this one begins.
+async fn fetch_piece(
+    http: &reqwest::Client,
+    url: &str,
+    path: &Path,
+    start: u64,
+    end: u64,
+    done: &AtomicU64,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    use futures::StreamExt;
+    let length = end - start;
+    let saved = tokio::fs::metadata(path).await.map(|meta| meta.len()).unwrap_or(0);
+    // A piece longer than its share is from another file: it starts again.
+    let mut have = if saved > length { 0 } else { saved };
+    if have > 0 {
+        done.fetch_add(have, Ordering::Relaxed);
+    }
+    for attempt in 1..=ATTEMPTS {
+        if have >= length {
+            return Ok(());
+        }
+        let request = http
+            .get(url)
+            .header(reqwest::header::RANGE, format!("bytes={}-{}", start + have, end - 1));
+        let response = match request.send().await {
+            Ok(response) => response,
+            Err(error) if have == 0 && error.is_connect() => return Err(UNREACHABLE.to_owned()),
+            Err(_) if attempt == ATTEMPTS => return Err(INTERRUPTED.to_owned()),
+            Err(_) => {
+                tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+                continue;
+            }
+        };
+        // Only the range asked for will do: anything else would be written at the wrong place.
+        if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(INTERRUPTED.to_owned());
+        }
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(have > 0)
+            .truncate(have == 0)
+            .open(path)
+            .await
+            .map_err(|_| "Aster cannot write to its own folder")?;
+        let mut sink = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
+        let mut stream = response.bytes_stream();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                drop(sink);
+                return Err(CANCELLED.into());
+            }
+            match tokio::time::timeout(STALL, stream.next()).await {
+                Ok(Some(Ok(chunk))) => {
+                    // A host that sends more than the range asked for still writes no further.
+                    let left = length.saturating_sub(have);
+                    if left == 0 {
+                        break;
+                    }
+                    let part = &chunk[..(chunk.len() as u64).min(left) as usize];
+                    let step = part.len() as u64;
+                    sink.write_all(part).await.map_err(|_| "Aster cannot write to its own folder")?;
+                    have += step;
+                    done.fetch_add(step, Ordering::Relaxed);
+                }
+                _ => break,
+            }
+        }
+        sink.flush().await.map_err(|_| "Aster cannot write to its own folder")?;
+        drop(sink);
+        if have >= length {
+            return Ok(());
+        }
+        if attempt < ATTEMPTS {
+            tokio::time::sleep(Duration::from_secs(2 * u64::from(attempt))).await;
+        }
+    }
+    Err(INTERRUPTED.into())
+}
+
+/// Joins the pieces in order into the file the rest of the pipeline reads, freeing each piece as it
+/// goes: the folder never needs room for two copies of the game.
+async fn assemble(target: &Path, count: usize) -> Result<u64, String> {
+    let file = tokio::fs::File::create(target).await.map_err(|_| "Aster cannot write to its own folder")?;
+    let mut sink = tokio::io::BufWriter::with_capacity(WRITE_BUFFER, file);
+    let mut written = 0u64;
+    for index in 0..count {
+        let path = piece_path(target, index);
+        let mut source = match tokio::fs::File::open(&path).await {
+            Ok(source) => source,
+            Err(_) => {
+                let _ = fs::remove_file(target);
+                return Err(INTERRUPTED.to_owned());
+            }
+        };
+        let copied = tokio::io::copy(&mut source, &mut sink).await;
+        drop(source);
+        match copied {
+            Ok(bytes) => written += bytes,
+            Err(_) => {
+                let _ = fs::remove_file(target);
+                return Err("Aster cannot write to its own folder".to_owned());
+            }
+        }
+        let _ = fs::remove_file(&path);
+    }
+    sink.flush().await.map_err(|_| "Aster cannot write to its own folder")?;
+    Ok(written)
 }
 
 // ---------------------------------------------------------------- unpacking
@@ -1974,6 +2197,35 @@ mod tests {
         // A name with a quote in it cannot break the header it sits in.
         let quoted = multipart("b", &[], Some(("a\"b.torrent", b"d")));
         assert!(String::from_utf8_lossy(&quoted).contains("filename=\"a_b.torrent\""));
+    }
+
+    #[test]
+    fn the_pieces_of_a_file_cover_it_once_and_in_order() {
+        // A hundred bytes over four connections: 25 each, and the last takes what is left.
+        assert_eq!(piece_ranges(100, 4), vec![(0, 25), (25, 50), (50, 75), (75, 100)]);
+        // A file that does not divide evenly still adds up to the whole file.
+        let ranges = piece_ranges(1001, 4);
+        assert_eq!(ranges.first().unwrap().0, 0);
+        assert_eq!(ranges.last().unwrap().1, 1001);
+        for pair in ranges.windows(2) {
+            assert_eq!(pair[0].1, pair[1].0);
+        }
+        // Never more pieces than there are bytes, and nothing to fetch is no piece at all.
+        assert_eq!(piece_ranges(3, 4), vec![(0, 1), (1, 2), (2, 3)]);
+        assert!(piece_ranges(0, 4).is_empty());
+    }
+
+    #[test]
+    fn the_size_of_a_file_is_read_from_a_range_answer() {
+        assert_eq!(total_of("bytes 0-0/1234"), Some(1234));
+        assert_eq!(total_of("bytes 0-0/*"), None);
+        assert_eq!(total_of("nonsense"), None);
+    }
+
+    #[test]
+    fn a_piece_sits_beside_the_file_it_belongs_to() {
+        let target = Path::new("C:\\Aster\\staging\\0042-Game.rar");
+        assert_eq!(piece_path(target, 2), Path::new("C:\\Aster\\staging\\0042-Game.rar.aster2"));
     }
 
     #[test]
