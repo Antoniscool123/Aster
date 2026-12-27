@@ -18,10 +18,13 @@ anything you would rather not share.
 
 `.github/workflows/release.yml` builds the Windows installer and puts it on a new release:
 
-- run it by hand from the Actions tab (it reads the version from `package.json`), or push a tag
-  named after that version (`v1.2.0`) — the tag and `package.json` have to agree, because the MSI
-  carries the version and Aster Setup refuses one that disagrees;
-- a hand-started run leaves a **draft** release unless you tick *Publish*; a pushed tag publishes;
+- a pull request builds the same installer and stops there — that is the check, and the installer is
+  attached to the run (14 days) so it can be tried;
+- a tag named after the version in `package.json` (`v1.2.0`) builds it too and leaves a **draft**
+  release; the tag and `package.json` have to agree, because the MSI carries the version and Aster
+  Setup refuses one that disagrees;
+- publishing is a click on the draft, or a hand-started run with *Publish* ticked (it fills in the
+  draft that is already there);
 - the release gets `Aster-Setup.exe` (the standalone setup, compiled by
   `src-tauri/setup/Build.ps1` from the MSI), the MSI itself, and `SHA256SUMS.txt`.
 

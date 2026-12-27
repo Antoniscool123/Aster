@@ -1,8 +1,12 @@
-name: Release
+name: Build and release
 
 # Builds the Windows installer with the same pipeline as a local release: `tauri build` makes the
 # MSI, and src-tauri/setup/Build.ps1 wraps it into the standalone Aster-Setup.exe that the download
 # button points at. Both go up on a new release.
+#
+# Pull requests run the same build without the release: the installer is the check. A pushed tag
+# builds too, and leaves a draft: a tag is a build, publishing it is a click (or a hand-started run
+# with Publish ticked).
 #
 # One thing only the release machine has: the Cemu TV-frame package (work/package-resources/
 # CemuReady-2.6), which is built locally and pinned by hash. It is not in the repository, so a
@@ -23,13 +27,20 @@ on:
   push:
     tags:
       - "v*"
+  pull_request:
+    # The installer is worth building for anything that can reach it; prose changes are not.
+    paths-ignore:
+      - "docs/**"
+      - "**/*.md"
+      - "LICENSE"
 
 permissions:
   contents: write
 
 concurrency:
   group: release-${{ github.ref }}
-  cancel-in-progress: false
+  # Two pull requests in a row only need the newer installer; a release run is never cut short.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   windows:
@@ -150,16 +161,17 @@ jobs:
           Set-Content -LiteralPath 'release/notes.md' -Value $notes -Encoding utf8
 
       - name: Publish the release
+        # A pull request builds the installer and stops there: its token cannot publish anyway.
+        if: github.event_name != 'pull_request'
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           DRAFT_INPUT: ${{ inputs.publish }}
-          EVENT: ${{ github.event_name }}
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = "${{ steps.version.outputs.tag }}"
-          # A tag someone pushed is a release; a hand-started run leaves a draft unless asked.
-          $draft = ($env:EVENT -eq 'workflow_dispatch') -and ($env:DRAFT_INPUT -ne 'true')
+          # Only a run that ticked Publish announces itself; a pushed tag leaves a draft.
+          $draft = $env:DRAFT_INPUT -ne 'true'
           $kind = if ($draft) { 'Draft' } else { 'Publication' }
           Write-Output "$kind of $tag"
           $existing = gh release view $tag --json tagName,isDraft 2>$null
