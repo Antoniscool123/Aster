@@ -388,6 +388,8 @@ export interface AsterSettings {
   installFolder?: string;
   /** Downloads that finish are unpacked and added to the library without a press. */
   autoInstallDownloads?: boolean;
+  /** The page the Browser page opens by itself; what a download pressed there goes through. */
+  browserStartPage?: string;
   artistImageSearch?: boolean;
   musicAppMix?: boolean;
   musicMixChannels?: 6 | 8;

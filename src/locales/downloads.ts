@@ -87,6 +87,22 @@ const entries = [
   ["Page {n} of {m}", "Pagina {n} di {m}", "Page {n} sur {m}", "Seite {n} von {m}", "Página {n} de {m}", "Страница {n} из {m}"],
   ["Nothing is downloading right now", "In questo momento non c’è nulla in download", "Rien n’est en cours de téléchargement", "Gerade wird nichts heruntergeladen", "Ahora mismo no se está descargando nada", "Сейчас ничего не загружается"],
   ["Nothing is installed from Downloads yet", "Non c’è ancora nulla installato da Download", "Rien n’a encore été installé depuis Téléchargements", "Aus Downloads ist noch nichts installiert", "Todavía no hay nada instalado desde Descargas", "Из «Загрузок» пока ничего не установлено"],
+  ["Browser", "Browser", "Navigateur", "Browser", "Navegador", "Браузер"],
+  ["Open an address", "Apri un indirizzo", "Ouvrir une adresse", "Adresse öffnen", "Abrir una dirección", "Открыть адрес"],
+  ["Start page", "Pagina iniziale", "Page d’accueil", "Startseite", "Página de inicio", "Начальная страница"],
+  ["Use this page as the start page", "Usa questa pagina come pagina iniziale", "Utiliser cette page comme page d’accueil", "Diese Seite als Startseite verwenden", "Usar esta página como página de inicio", "Сделать эту страницу начальной"],
+  ["Not set", "Non impostata", "Non définie", "Nicht festgelegt", "Sin definir", "Не задана"],
+  ["Reload", "Ricarica", "Recharger", "Neu laden", "Recargar", "Перезагрузить"],
+  ["Close the page", "Chiudi la pagina", "Fermer la page", "Seite schließen", "Cerrar la página", "Закрыть страницу"],
+  ["Type a web address, like example.com", "Scrivi un indirizzo web, per esempio example.com", "Saisissez une adresse web, par exemple example.com", "Gib eine Webadresse ein, etwa example.com", "Escribe una dirección web, por ejemplo example.com", "Введите веб-адрес, например example.com"],
+  ["That is not an address Aster can open", "Non è un indirizzo che Aster può aprire", "Ce n’est pas une adresse qu’Aster peut ouvrir", "Diese Adresse kann Aster nicht öffnen", "Esa no es una dirección que Aster pueda abrir", "Это не адрес, который Aster может открыть"],
+  ["The page has no room here", "La pagina non ha spazio qui", "La page n’a pas de place ici", "Die Seite hat hier keinen Platz", "La página no tiene espacio aquí", "Странице здесь не хватает места"],
+  ["Start page saved", "Pagina iniziale salvata", "Page d’accueil enregistrée", "Startseite gespeichert", "Página de inicio guardada", "Начальная страница сохранена"],
+  ["Start page forgotten", "Pagina iniziale dimenticata", "Page d’accueil oubliée", "Startseite vergessen", "Página de inicio olvidada", "Начальная страница забыта"],
+  ["A download from this page goes to TorBox", "Un download da questa pagina va su TorBox", "Un téléchargement de cette page va sur TorBox", "Ein Download dieser Seite geht an TorBox", "Una descarga de esta página va a TorBox", "Загрузка с этой страницы идёт в TorBox"],
+  ["No page is open. Open an address to start, and Aster keeps the page for next time.", "Nessuna pagina aperta. Apri un indirizzo per iniziare: Aster ricorda la pagina per la prossima volta.", "Aucune page ouverte. Ouvrez une adresse pour commencer : Aster garde la page pour la prochaine fois.", "Keine Seite offen. Öffne eine Adresse, um zu beginnen – Aster merkt sich die Seite für das nächste Mal.", "No hay ninguna página abierta. Abre una dirección para empezar y Aster guardará la página para la próxima vez.", "Страница не открыта. Откройте адрес, чтобы начать: Aster запомнит страницу на следующий раз."],
+  ["The page built that file itself, so TorBox cannot fetch it", "La pagina ha creato quel file da sé, quindi TorBox non può scaricarlo", "La page a créé ce fichier elle-même, TorBox ne peut donc pas le récupérer", "Die Seite hat diese Datei selbst erzeugt, TorBox kann sie nicht abrufen", "La página ha creado ese archivo por sí misma, así que TorBox no puede descargarlo", "Страница создала этот файл сама, поэтому TorBox не может его загрузить"],
+  ["The page opens in the app window", "La pagina si apre nella finestra dell’app", "La page s’ouvre dans la fenêtre de l’application", "Die Seite öffnet sich im Fenster der App", "La página se abre en la ventana de la aplicación", "Страница открывается в окне приложения"],
 ];
 
 export const downloadsStrings: Record<string, Catalog> = Object.fromEntries(

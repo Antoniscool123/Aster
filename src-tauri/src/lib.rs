@@ -14,6 +14,8 @@ mod youtube_check;
 mod windows_update;
 mod aster_update;
 mod site_viewer;
+/// A page of the web inside Aster, whose downloads go to TorBox (browser.rs).
+mod browser;
 mod news_article;
 mod guide;
 mod home_timing;
@@ -4435,6 +4437,14 @@ pub fn run() {
             torbox::download_delete,
             torbox::torbox_add_torrent,
             torbox::torrent_folder,
+            browser::open_browser_page,
+            browser::navigate_browser_page,
+            browser::place_browser_page,
+            browser::browser_page_state,
+            browser::step_browser_page,
+            browser::reload_browser_page,
+            browser::show_browser_page,
+            browser::close_browser_page,
         ]))
         .on_window_event(|window, event| {
             #[cfg(windows)]

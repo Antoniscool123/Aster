@@ -1,7 +1,11 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { motion } from "motion/react";
-import { api } from "../api";
+import { api, isTauri } from "../api";
 import { patchAster } from "../aster";
+import {
+  browserAddress, closeBrowserPage, openBrowserPage, placeBrowserPage, reloadBrowserPage, showBrowserPage,
+  startAddress, stepBrowserPage, watchBrowserDownloads, watchBrowserPage, type BrowserBounds,
+} from "../browser";
 import { ActionConfirmation } from "../components/ActionConfirmation";
 import { AsterIcon } from "../components/AsterIcon";
 import { AsterLoader } from "../components/AsterLoader";
@@ -27,13 +31,14 @@ import "./downloads.css";
 const ARCHIVE = /\.(zip|7z|rar|r\d\d|\d{3}|tar|gz|tgz|bz2|xz|cab|iso)$/i;
 const TORRENT = /\.torrent$/i;
 
-/** The four places the page has, in the order the tabs show them. */
-type Page = "queue" | "installs" | "installed" | "setup";
+/** The five places the page has, in the order the tabs show them. */
+type Page = "queue" | "installs" | "installed" | "browser" | "setup";
 
 const PAGES: { id: Page; label: string; icon: string }[] = [
   { id: "queue", label: "Queue", icon: "download" },
   { id: "installs", label: "Installs", icon: "restore" },
   { id: "installed", label: "Installed", icon: "library" },
+  { id: "browser", label: "Browser", icon: "link" },
   { id: "setup", label: "Setup", icon: "settings" },
 ];
 
@@ -52,7 +57,13 @@ type Row =
   | { key: string; kind: "game"; game: Game }
   | { key: string; kind: "refresh" }
   | { key: string; kind: "entry"; entry: TorboxEntry }
-  | { key: string; kind: "job"; job: InstallJob };
+  | { key: string; kind: "job"; job: InstallJob }
+  | { key: string; kind: "browser-go" }
+  | { key: string; kind: "browser-start" }
+  | { key: string; kind: "browser-here"; url: string }
+  | { key: string; kind: "browser-back" }
+  | { key: string; kind: "browser-reload" }
+  | { key: string; kind: "browser-close" };
 
 /** Bytes, with nothing standing in for a zero that is real: an install starts at 0 of 3 GB. */
 function amount(bytes: number) {
@@ -374,6 +385,12 @@ export function Downloads({ active }: { active: boolean }) {
   const [confirming, setConfirming] = useState<{ kind: "remove"; entry: TorboxEntry } | { kind: "forget" } | { kind: "delete"; game: Game } | null>(null);
   const games = useStore((state) => state.games);
   const [torrents, setTorrents] = useState<string | null>(null);
+  // The browser page: the address it opens at, the one it is on, and whether its panel is up.
+  const startPage = useStore((state) => state.settings?.aster?.browserStartPage ?? "");
+  const [address, setAddress] = useState("");
+  const [addressTyping, setAddressTyping] = useState<"open" | "start" | null>(null);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const stage = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const selection = useId();
   const autoInstall = useStore((state) => state.settings?.aster?.autoInstallDownloads === true);
@@ -396,6 +413,88 @@ export function Downloads({ active }: { active: boolean }) {
     let live = true;
     torrentFolder().then((folder) => { if (live) setTorrents(folder || null); }).catch(() => {});
     return () => { live = false; };
+  }, []);
+
+  /** The rectangle the browser panel fills, in fractions of the window: the space the stage leaves. */
+  const stageBounds = (): BrowserBounds | null => {
+    const element = stage.current;
+    if (!element) return null;
+    const rect = element.getBoundingClientRect();
+    const { innerWidth: width, innerHeight: height } = window;
+    if (!width || !height || rect.width < 8 || rect.height < 8) return null;
+    return {
+      x: Math.max(0, rect.left) / width,
+      y: Math.max(0, rect.top) / height,
+      width: Math.min(rect.width, width - rect.left) / width,
+      height: Math.min(rect.height, height - rect.top) / height,
+    };
+  };
+
+  /** Opens the panel on an address, in the stage, and keeps the address for the toolbar. */
+  const openPage = (input: string) => {
+    const url = browserAddress(input);
+    if (!url) return toast(t("That is not an address Aster can open"), "warn");
+    const bounds = stageBounds();
+    if (!bounds) return toast(t("The page has no room here"), "warn");
+    openBrowserPage(url, bounds)
+      .then((state) => { setAddress(state.url || url); setPanelOpen(true); })
+      .catch((error) => toast(errorText(error), "warn"));
+  };
+
+  const rememberStart = (url: string) => {
+    patchAster({ browserStartPage: url })
+      .then(() => toast(t("Start page saved")))
+      .catch((error) => toast(errorText(error), "warn"));
+  };
+
+  /** The address on the clipboard, opened as it is: a page or a file, whatever was copied. */
+  const pasteAddress = async () => {
+    const text = (await api.readClipboard().catch(() => "")).trim();
+    if (!text) return toast(t("The clipboard is empty"), "warn");
+    openPage(text);
+  };
+
+  // The chosen page opens by itself when this page is on screen; leaving takes the panel with it.
+  useEffect(() => {
+    if (page !== "browser" || !active) return;
+    const home = startAddress(startPage);
+    if (home) openPage(home);
+    return () => { void closeBrowserPage().catch(() => {}); setPanelOpen(false); };
+    // The start page only decides once, on entering: setting it from this page keeps the panel where it is.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page, active]);
+
+  // A window that changes size, or a stage that is laid out again, moves the panel with it.
+  useEffect(() => {
+    if (!panelOpen || page !== "browser") return;
+    const follow = () => {
+      const bounds = stageBounds();
+      if (bounds) void placeBrowserPage(bounds).catch(() => {});
+    };
+    const observer = new ResizeObserver(follow);
+    if (stage.current) observer.observe(stage.current);
+    window.addEventListener("resize", follow);
+    return () => { observer.disconnect(); window.removeEventListener("resize", follow); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [panelOpen, page]);
+
+  useEffect(() => {
+    let stop = () => {};
+    void watchBrowserPage((url) => setAddress(url)).then((off) => { stop = off; });
+    return () => stop();
+  }, []);
+
+  // A download pressed on the page: TorBox takes the link, and the install follows the same rules.
+  useEffect(() => {
+    let stop = () => {};
+    void watchBrowserDownloads((download) => {
+      if (download.error) return toast(t(download.error), "warn");
+      toast(download.added?.cached === true ? t("TorBox already had this one — it is ready now") : t("Added to TorBox"), "good");
+      if (autoRef.current && download.added?.id) settle(watchDownload("link", download.added.id));
+      refresh();
+    }).then((off) => { stop = off; });
+    return () => stop();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /** The games Aster installed into this folder: the ones it can delete again. */
@@ -498,6 +597,16 @@ export function Downloads({ active }: { active: boolean }) {
     if (page === "installed") {
       return installed.slice(gamesAt * INSTALLED_PAGE, gamesAt * INSTALLED_PAGE + INSTALLED_PAGE)
         .map((game) => ({ key: `game:${game.id}`, kind: "game" as const, game }));
+    }
+    // The browser: the address to open, the one it keeps, and what can be done with the page.
+    if (page === "browser") {
+      const list: Row[] = [{ key: "browser-go", kind: "browser-go" }, { key: "browser-start", kind: "browser-start" }];
+      if (panelOpen) {
+        if (address) list.push({ key: "browser-here", kind: "browser-here", url: address });
+        list.push({ key: "browser-back", kind: "browser-back" }, { key: "browser-reload", kind: "browser-reload" },
+          { key: "browser-close", kind: "browser-close" });
+      }
+      return list;
     }
     const list: Row[] = [];
     if (!linked) list.push({ key: "account", kind: "account" });
@@ -632,6 +741,17 @@ export function Downloads({ active }: { active: boolean }) {
       .catch((error) => { setQueueError(errorText(error)); toast(errorText(error), "warn"); });
   };
 
+  /** What each button of the browser page says, on the row that presses it. */
+  const browserAction = (row: Row): { icon: string; title: string; detail: string | null } | null => {
+    if (row.kind === "browser-go") return { icon: "search", title: t("Open an address"), detail: address || null };
+    if (row.kind === "browser-start") return { icon: "home", title: t("Start page"), detail: startAddress(startPage) ?? t("Not set") };
+    if (row.kind === "browser-here") return { icon: "check", title: t("Use this page as the start page"), detail: row.url };
+    if (row.kind === "browser-back") return { icon: "restore", title: t("Back"), detail: null };
+    if (row.kind === "browser-reload") return { icon: "libraryRefresh", title: t("Reload"), detail: null };
+    if (row.kind === "browser-close") return { icon: "hidden", title: t("Close the page"), detail: null };
+    return null;
+  };
+
   const activate = (row: Row) => {
     if (row.kind === "account") {
       if (account?.linked) setConfirming({ kind: "forget" });
@@ -657,6 +777,12 @@ export function Downloads({ active }: { active: boolean }) {
       if (found) openGameDetails(found);
     }
     if (row.kind === "refresh") return refresh();
+    if (row.kind === "browser-go") return setAddressTyping("open");
+    if (row.kind === "browser-start") return setAddressTyping("start");
+    if (row.kind === "browser-here") return rememberStart(row.url);
+    if (row.kind === "browser-back") return void stepBrowserPage(-1).catch((error) => toast(errorText(error), "warn"));
+    if (row.kind === "browser-reload") return void reloadBrowserPage().catch((error) => toast(errorText(error), "warn"));
+    if (row.kind === "browser-close") { setPanelOpen(false); return void closeBrowserPage().catch(() => {}); }
     if (row.kind === "entry") {
       if (!row.entry.ready) return toast(t("TorBox is still getting this one"), "info");
       if (!destination) return setPicker({ mode: "folder", pending: row.entry });
@@ -673,7 +799,12 @@ export function Downloads({ active }: { active: boolean }) {
     }
   };
 
-  const busy = connecting || typing || linkTyping || !!linkPage || !!picker || !!confirming;
+  const busy = connecting || typing || linkTyping || !!linkPage || !!picker || !!confirming || !!addressTyping;
+  // Aster's own prompts and pickers are drawn under the panel: the page steps back while one is up.
+  useEffect(() => {
+    if (!panelOpen) return;
+    void showBrowserPage(!busy).catch(() => {});
+  }, [panelOpen, busy]);
   const focused = rows[at];
   useInput((action) => {
     if (action === "lb") return shiftPage(-1);
@@ -688,6 +819,7 @@ export function Downloads({ active }: { active: boolean }) {
     if (action === "x" && focused?.kind === "entry") return setConfirming({ kind: "remove", entry: focused.entry });
     if (action === "x" && focused?.kind === "job") return activate(focused);
     if (action === "x" && focused?.kind === "game") return setConfirming({ kind: "delete", game: focused.game });
+    if (action === "x" && focused?.kind === "browser-go") return void pasteAddress();
     if (action === "y" && linked) return refresh();
     return false;
   }, Layer.view, active && !busy);
@@ -697,7 +829,7 @@ export function Downloads({ active }: { active: boolean }) {
   else hints.push(["a", t("Select")]);
   const listPages = page === "queue" ? queuePages : page === "installed" ? gamePages : 1;
   if (listPages > 1) hints.push(["dpadx", t("Pages")]);
-  if (focused?.kind === "add" || focused?.kind === "link") hints.push(["x", t("Paste from clipboard")]);
+  if (focused?.kind === "add" || focused?.kind === "link" || focused?.kind === "browser-go") hints.push(["x", t("Paste from clipboard")]);
   if (focused?.kind === "entry") hints.push(["x", t("Remove")]);
   if (focused?.kind === "game") hints.push(["x", t("Delete")]);
   if (linked) hints.push(["y", t("Refresh")]);
@@ -794,6 +926,17 @@ export function Downloads({ active }: { active: boolean }) {
         <Bar value={progress} />
       </button>;
     }
+    const action = browserAction(row);
+    if (action) {
+      return <button key={row.key} type="button" className={`downloads-row browser-action${isFocused ? " is-focused" : ""}`}
+        onClick={() => { focus(); activate(row); }}>
+        <span className="downloads-badge"><AsterIcon name={action.icon} /></span>
+        <span className="downloads-row-text">
+          <span className="downloads-row-title">{action.title}</span>
+          {action.detail && <span className="downloads-row-detail">{action.detail}</span>}
+        </span>
+      </button>;
+    }
     if (row.kind === "game") {
       return <button key={row.key} type="button" className={`downloads-row downloads-installed${isFocused ? " is-focused" : ""}`}
         onClick={() => { focus(); activate(row); }}>
@@ -804,6 +947,7 @@ export function Downloads({ active }: { active: boolean }) {
         </span>
       </button>;
     }
+    if (row.kind !== "job") return null;
     const job = row.job;
     if (jobRunning(job)) {
       return <NowCard key={row.key} job={job} rate={rates[job.id] ?? 0} focused={isFocused}
@@ -825,6 +969,7 @@ export function Downloads({ active }: { active: boolean }) {
     queue: queue.filter((entry) => entry.ready).length,
     installs: running.length,
     installed: installed.length,
+    browser: 0,
     setup: 0,
   };
 
@@ -841,6 +986,16 @@ export function Downloads({ active }: { active: boolean }) {
         {!rows.length && <Nothing icon="library" label={t("Nothing is installed from Downloads yet")} />}
         {gamePages > 1 && <Pager at={gamesAt} pages={gamePages} onTurn={turnPage} />}
       </>;
+    }
+    if (page === "browser") {
+      return <div className="downloads-browser">
+        <div className="downloads-browser-bar">{rows.map(renderRow)}</div>
+        <p className="downloads-browser-caption">{t("A download from this page goes to TorBox")}</p>
+        <div className={`downloads-browser-stage${panelOpen ? " is-open" : ""}`} ref={stage}>
+          {!panelOpen && <Nothing icon="link" label={t("No page is open. Open an address to start, and Aster keeps the page for next time.")} />}
+          {!isTauri && panelOpen && <p className="downloads-browser-note">{t("The page opens in the app window")}</p>}
+        </div>
+      </div>;
     }
     if (page === "setup") {
       return <div className="downloads-list">{rows.map(renderRow)}</div>;
@@ -910,6 +1065,28 @@ export function Downloads({ active }: { active: boolean }) {
 
     {linkTyping && <TextPrompt title={t("Install from a link")} hint={t("Paste the link to a game, or to the page it is on")}
       initial="" maxLength={2048} onDone={submitPageUrl} />}
+
+    {addressTyping && <TextPrompt title={addressTyping === "start" ? t("Start page") : t("Open an address")}
+      hint={t("Type a web address, like example.com")}
+      initial={addressTyping === "start" ? startPage : address} maxLength={2048}
+      onDone={(value) => {
+        const typing = addressTyping;
+        setAddressTyping(null);
+        const text = (value ?? "").trim();
+        // An empty start page forgets the one that was there; an empty address opens nothing.
+        if (!text) {
+          if (typing === "start" && startPage) {
+            patchAster({ browserStartPage: "" })
+              .then(() => toast(t("Start page forgotten")))
+              .catch((error) => toast(errorText(error), "warn"));
+          }
+          return;
+        }
+        const url = browserAddress(text);
+        if (!url) return toast(t("That is not an address Aster can open"), "warn");
+        if (typing === "start") return rememberStart(url);
+        openPage(url);
+      }} />}
 
     {linkPage && <LinkPanel page={linkPage.page} links={linkPage.links} onPick={installLink} onClose={() => setLinkPage(null)} />}
 
