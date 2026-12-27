@@ -34,6 +34,11 @@ start the stock emulator — and the run's summary says so; with it in place, th
 usual. Everything else the bundle needs (the binaries in `src-tauri/resources` and `src-tauri/lib`)
 is committed.
 
+`src-tauri/src/youtube_proof.js` — the script the hidden page runs to prove a play comes from a real
+web page — is in neither the repository nor upstream. `src-tauri/build.rs` copies it into the build
+when it sits next to `youtube_proof.rs` and writes an empty script when it does not; an empty script
+means Aster skips that route and YouTube audio plays the way it does without a proof.
+
 ## License of contributions
 
 Aster is licensed under GPL-3.0-or-later. By submitting a contribution you agree that it
