@@ -1082,6 +1082,12 @@ async fn run(app: AppHandle, id: u64, name: String, folder: PathBuf, source: Sou
             let _ = fs::remove_dir_all(&work);
             return Err(EMPTY_ARCHIVE.into());
         }
+        // A repack often holds the game in a second archive, or an ISO: unpack what is inside until
+        // there is something to launch.
+        if let Err(error) = expand_archives(&work, &name, &cancel) {
+            let _ = fs::remove_dir_all(&work);
+            return Err(error);
+        }
         // One folder inside the unpacked one is the game itself, as most archives come.
         let root = single_folder(&work).unwrap_or_else(|| work.clone());
         if fs::rename(&root, &final_folder).is_err() {
@@ -1328,6 +1334,90 @@ fn archive_kind_of(path: &Path) -> Option<Archive> {
         "7z" => Some(Archive::SevenZip),
         _ => Some(Archive::Other),
     }
+}
+
+/// Archives inside an archive, three deep at most, unpacked where they lie and then removed. It
+/// stops as soon as there is a program to launch, so the files a game keeps of its own are left
+/// alone unless the archive held nothing else.
+fn expand_archives(root: &Path, name: &str, stop: &AtomicBool) -> Result<(), String> {
+    for _ in 0..3 {
+        if find_program(root, name).is_some() {
+            return Ok(());
+        }
+        let nested = nested_archives(root);
+        if nested.is_empty() {
+            return Ok(());
+        }
+        for archive in nested {
+            if stop.load(Ordering::Acquire) {
+                return Err(CANCELLED.into());
+            }
+            let Some(kind) = archive_kind_of(&archive) else { continue };
+            let folder = archive.parent().map(Path::to_path_buf).unwrap_or_else(|| root.to_path_buf());
+            unpack(&archive, &folder, kind, stop)?;
+            // What came out is in place: the archive it came from is not needed again.
+            let _ = fs::remove_file(&archive);
+            if find_program(root, name).is_some() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The archives lying in the tree, the first volume of a set only: the rest of a set is part of
+/// that archive, not one of its own.
+fn nested_archives(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = 0;
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 20_000 {
+                return found;
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
+            if metadata.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !metadata.is_file() {
+                continue;
+            }
+            let name = path.file_name().map(|name| name.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if later_volume(&name) {
+                continue;
+            }
+            if archive_kind_of(&path).is_some() {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// A volume after the first: `.r00` follows `.rar`, `.002` follows `.001`, `part2.rar` follows
+/// `part1.rar`. The first one is unpacked, and it brings the rest with it.
+fn later_volume(name: &str) -> bool {
+    let tail = name.rsplit('.').next().unwrap_or("");
+    let numbered = !tail.is_empty() && tail.chars().all(|character| character.is_ascii_digit());
+    // 7-Zip's own sets: .001 opens the set.
+    if tail.len() == 3 && numbered {
+        return tail != "001";
+    }
+    // RAR, older layout: .rar opens the set and .r00 follows it.
+    if tail.len() == 3 && tail.starts_with('r') && tail[1..].chars().all(|character| character.is_ascii_digit()) {
+        return true;
+    }
+    // RAR, newer layout: part1.rar opens the set.
+    if let Some((_, rest)) = name.rsplit_once(".part") {
+        let first = rest.strip_suffix(".rar").map(|digits| digits.trim_start_matches('0')).unwrap_or("");
+        return first != "1";
+    }
+    false
 }
 
 /// Only plain names: no drive, no `..`, no stream or device. Aster writes these files itself.
@@ -1727,6 +1817,33 @@ mod tests {
         let named = folder.join("game.rar");
         fs::write(&named, b"MZ\x90\x00").unwrap();
         assert_eq!(archive_kind_of(&named), Some(Archive::Other));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn a_set_is_opened_by_its_first_volume() {
+        assert!(!later_volume("game.rar"));
+        assert!(later_volume("game.r00"));
+        assert!(later_volume("game.r99"));
+        assert!(!later_volume("game.zip.001"));
+        assert!(later_volume("game.zip.002"));
+        assert!(!later_volume("game.part1.rar"));
+        assert!(!later_volume("game.part01.rar"));
+        assert!(later_volume("game.part2.rar"));
+        assert!(!later_volume("game.zip"));
+    }
+
+    #[test]
+    fn archives_inside_an_archive_are_found() {
+        let folder = std::env::temp_dir().join(format!("aster-nested-{}", std::process::id()));
+        let inner = folder.join("Game");
+        let _ = fs::create_dir_all(&inner);
+        fs::write(inner.join("Game.rar"), b"Rar!\x1a\x07\x01\x00").unwrap();
+        fs::write(inner.join("Game.r00"), b"Rar!\x1a\x07\x01\x00").unwrap();
+        fs::write(inner.join("Game.exe"), b"MZ\x90\x00").unwrap();
+        let found = nested_archives(&folder);
+        // The set's first volume only, and the program is not an archive.
+        assert_eq!(found, vec![inner.join("Game.rar")]);
         let _ = fs::remove_dir_all(&folder);
     }
 
