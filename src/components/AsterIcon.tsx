@@ -101,6 +101,12 @@ const paths: Record<string, string> = {
   micInput: "M9 5a3 3 0 0 1 3 -3a3 3 0 0 1 3 3v5a3 3 0 0 1 -3 3a3 3 0 0 1 -3 -3l0 -5 M5 10a7 7 0 0 0 14 0 M8 21l8 0 M12 17l0 4",
   micLevel: "M15 12.9a5 5 0 1 0 -3.902 -3.9 M15 12.9l-3.902 -3.899l-7.513 8.584a2 2 0 1 0 2.827 2.83l8.588 -7.515",
   displayBrightness: "M9 12a3 3 0 1 0 6 0a3 3 0 1 0 -6 0 M12 5l0 -2 M17 7l1.4 -1.4 M19 12l2 0 M17 17l1.4 1.4 M12 19l0 2 M7 17l-1.4 1.4 M6 12l-2 0 M7 7l-1.4 -1.4",
+  // Tabler «folder»: where the Downloads page puts a game, and «archive»: the file it unpacks.
+  folder: "M5 4h4l3 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2v-11a2 2 0 0 1 2 -2",
+  archive: "M3 4m0 2a2 2 0 0 1 2 -2h14a2 2 0 0 1 2 2v0a2 2 0 0 1 -2 2h-14a2 2 0 0 1 -2 -2z M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-10 M10 12l4 0",
+  check: "M5 12l5 5l9 -10",
+  warning: "M12 9v4 M12 17l.01 0 M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636 -2.87l-8.106 -13.536a1.914 1.914 0 0 0 -3.274 0z",
+  up: "M12 5l0 14 M5 12l7 -7l7 7",
 };
 
 const brands: Record<string, string> = {

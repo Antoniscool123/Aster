@@ -26,6 +26,12 @@ Aster brings together games from Steam, Xbox, Epic Games, GOG, Amazon, EA, Ubiso
 
 Covers, banners, backgrounds, logos and icons are available from SteamGridDB and supported stores.
 
+### Downloads
+
+The Downloads tab adds games without a store: connect [TorBox](https://torbox.app) with your API key on the tab itself, then paste the link to a download you have there — a magnet link, an NZB link, or a direct link to a file. TorBox carries the download; Aster fetches it when it is ready, unpacks the archive (`.zip`, `.7z`, `.rar`) into the folder you choose, finds the program inside it and adds the game to your library. Archives already on this PC can be installed the same way, without TorBox.
+
+Nothing is searched for or suggested in Aster: the page takes the links you give it, and the games that come out of them are files of yours. **7-Zip** unpacks what Windows' own readers cannot; Aster ships a copy, and one you installed is used when the bundled copy is missing.
+
 ### Game details
 
 The game details page combines information about a title with your activity and installation details. Available information varies by game and source.

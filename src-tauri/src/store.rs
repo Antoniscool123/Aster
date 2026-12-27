@@ -275,6 +275,9 @@ pub struct Accounts {
     /// RetroAchievements login token for the emulators (E59); the password itself is never kept.
     #[serde(with = "secret", default)]
     pub retro_token: String,
+    /// TorBox API key: the Downloads page's own account, sealed like the rest (torbox.rs).
+    #[serde(with = "secret", default, skip_serializing_if = "String::is_empty")]
+    pub torbox_key: String,
     /// Cached XSTS token, good for about a day.
     pub xbox_session: crate::accounts::XboxSession,
 }

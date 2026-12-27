@@ -1,0 +1,103 @@
+/* The Downloads page: the TorBox account, what it holds, and the installs running beside them. */
+
+.downloads { gap: .9rem; overflow: hidden; }
+
+.downloads-head h1 { margin: 0; font-size: clamp(2.2rem, 3vw, 3.4rem); }
+.downloads-head p { margin: .35rem 0 0; max-inline-size: 62ch; color: var(--ink-2); }
+
+.downloads-rows {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: .55rem;
+  min-block-size: 0;
+  padding-inline-end: .45rem;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.downloads-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .3rem 1rem;
+  inline-size: 100%;
+  padding: .95rem 1.15rem;
+  border: 1px solid transparent;
+  border-radius: 1rem;
+  background: var(--glass);
+  color: var(--ink);
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  transition: box-shadow .16s ease, border-color .16s ease, background .16s ease;
+}
+.downloads-row:hover { background: var(--glass-hi); }
+.downloads-row.is-focused { border-color: var(--ui-line-strong); box-shadow: var(--ui-focus); }
+.downloads-row .aster-icon { inline-size: 1.6rem; block-size: 1.6rem; }
+.downloads-account { background: var(--glass-hi); }
+
+.downloads-row-title { font-weight: 640; overflow-wrap: anywhere; }
+.downloads-row-detail { color: var(--ink-2); font-size: max(13px, .95rem); overflow-wrap: anywhere; }
+.downloads-row-detail:empty { display: none; }
+
+/* A download and an install both carry their own bar across the row, under the words. */
+.downloads-download .downloads-bar, .downloads-job .downloads-bar { grid-column: 1 / -1; }
+
+.downloads-bar {
+  block-size: .35rem;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--ui-surface-3);
+}
+.downloads-bar span {
+  display: block;
+  block-size: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+  transition: inline-size .3s ease;
+}
+/* Unpacking with 7-Zip can't say how far along it is: the bar keeps moving instead of filling. */
+.downloads-bar.is-unknown span { inline-size: 32%; animation: downloads-running 1.15s ease-in-out infinite; }
+@keyframes downloads-running {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(320%); }
+}
+
+.downloads-job.is-done .aster-icon { color: var(--ui-good); }
+.downloads-job.is-failed .aster-icon, .downloads-error { color: var(--ui-bad); }
+.downloads-job.is-failed .downloads-row-detail { color: var(--ui-bad); }
+
+.downloads-error { margin: 0; font-size: max(13px, .95rem); }
+.downloads-empty { margin: 0; padding: .9rem .3rem 0; color: var(--ink-3); }
+.downloads-waiting { display: grid; place-items: center; padding: 2rem 0; }
+
+/* Choosing a folder, or the archive to unpack: the same browser over the page. */
+.downloads-backdrop {
+  position: fixed;
+  z-index: 40;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--ui-scrim);
+}
+.downloads-picker {
+  display: flex;
+  flex-direction: column;
+  gap: .85rem;
+  inline-size: min(46rem, 92vw);
+  max-block-size: min(82vh, 42rem);
+  padding: 1.4rem 1.5rem 1.2rem;
+  border: 1px solid var(--ui-line-strong);
+  border-radius: 1.25rem;
+  background: var(--ui-surface-1);
+  box-shadow: 0 1.4rem 3.4rem rgb(0 0 0 / .42);
+}
+.downloads-picker h2 { margin: 0; font-size: max(18px, 1.5rem); }
+.downloads-path { margin: .25rem 0 0; color: var(--ink-3); font-size: max(12px, .9rem); overflow-wrap: anywhere; }
+.downloads-picker .downloads-rows { padding-inline-end: .3rem; }
+
+@media (max-width: 900px) {
+  .downloads-row { grid-template-columns: auto minmax(0, 1fr); }
+  .downloads-row-detail { grid-column: 2; }
+}

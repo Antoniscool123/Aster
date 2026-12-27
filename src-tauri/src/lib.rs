@@ -246,6 +246,7 @@ mod failure;
 mod model;
 mod pick;
 mod store;
+mod torbox;
 mod store_game_operations;
 mod audio_devices;
 mod spatial_audio;
@@ -2248,6 +2249,12 @@ async fn import_game_folder(app: AppHandle, folder: String, games: Vec<folder_im
 /// arguments) but tracked through the exe they point at; exes get their product name.
 #[tauri::command]
 async fn add_custom_game(app: AppHandle, path: String, name: Option<String>, target: Option<String>) -> Result<Vec<Game>, String> {
+    add_custom_game_at(app, path, name, target).await
+}
+
+/// The same, for the rest of the backend: the Downloads page adds the program it unpacked with this
+/// (torbox.rs), so a game it installs is a game added by hand in every way that matters.
+pub(crate) async fn add_custom_game_at(app: AppHandle, path: String, name: Option<String>, target: Option<String>) -> Result<Vec<Game>, String> {
     let state = app.state::<AppState>();
     if state.user.lock().unwrap().custom.iter().any(|c| c.path.eq_ignore_ascii_case(&path)) {
         return Err("That one is already in your library".into());
@@ -3892,6 +3899,7 @@ pub fn run() {
             if !isolated_qa { aurelia_library::start(app.handle().clone()); }
             app.manage(aster_services::MusicCoverScope::default());
             app.manage(stremio_account::StremioLink::default());
+            app.manage(torbox::Torbox::default());
             allow_assets(app.handle(), &dirs);
             allow_assets(app.handle(), &customs);
             launcher::spawn_tracker(app.handle().clone());
@@ -4412,6 +4420,16 @@ pub fn run() {
             steam_store_page,
             official_steam_artwork,
             art::gog_portrait,
+            torbox::torbox_account,
+            torbox::torbox_connect,
+            torbox::torbox_forget,
+            torbox::torbox_downloads,
+            torbox::torbox_add,
+            torbox::torbox_remove,
+            torbox::torbox_install,
+            torbox::torbox_install_archive,
+            torbox::torbox_jobs,
+            torbox::torbox_cancel,
         ]))
         .on_window_event(|window, event| {
             #[cfg(windows)]

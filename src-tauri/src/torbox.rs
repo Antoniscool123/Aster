@@ -1,0 +1,1289 @@
+//! Games through TorBox, into the library: the download the player adds on the Downloads page,
+//! its archive unpacked into the folder they chose, and the program inside it added to Aster.
+//!
+//! The sources are the player's own: a magnet link, an NZB link, or a direct link to a file, added
+//! with their TorBox API key. Nothing is searched for or suggested here. The archive (.zip, .7z,
+//! .rar) is unpacked with the crates Aster already uses for its own archives; where those stop,
+//! 7-Zip does it, and Windows' own `tar` (libarchive) is the last resort.
+//!
+//! The key is kept in the same sealed store as the other accounts (store::secret), never in the
+//! page. A job lives in memory only: the extracted game is what lasts.
+
+use std::{
+    collections::HashMap,
+    fs,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::AsyncWriteExt;
+
+use crate::store::AppState;
+
+/// Where TorBox answers. The key travels in `Authorization: Bearer` everywhere except the
+/// download-link call, which takes it as `token`, as TorBox asks.
+const API: &str = "https://api.torbox.app/v1/api";
+/// The event every job change is announced with; the Downloads page listens for it.
+const JOB_EVENT: &str = "aster:torbox-job";
+const MAX_JSON: usize = 8 * 1024 * 1024;
+const MAX_JOBS: usize = 40;
+/// What a change of phase is written as, so the page can name it without guessing.
+const PHASE_DOWNLOAD: &str = "download";
+const PHASE_EXTRACT: &str = "extract";
+const PHASE_IMPORT: &str = "import";
+const PHASE_DONE: &str = "done";
+const PHASE_FAILED: &str = "failed";
+const PHASE_CANCELLED: &str = "cancelled";
+
+const NO_KEY: &str = "Connect TorBox in Downloads first";
+const BAD_KEY: &str = "TorBox didn't accept this API key";
+const UNREACHABLE: &str = "Cannot reach TorBox. Check the connection and try again";
+const ANSWER: &str = "TorBox sent an answer Aster didn't understand";
+const BUSY: &str = "TorBox is busy. Try again in a minute";
+const CANCELLED: &str = "The install was cancelled";
+const INTERRUPTED: &str = "The download was interrupted. Try again";
+const UNREADABLE: &str = "The archive could not be opened";
+const NO_SPACE: &str = "Not enough free space for this game";
+const NO_PROGRAM: &str = "No program to launch was found in the archive";
+const NO_UNPACKER: &str = "Aster has no way to unpack this archive. Install 7-Zip and try again";
+
+static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
+
+/// The jobs running now and the ones that ended since Aster started, and how to stop each.
+#[derive(Default)]
+pub struct Torbox {
+    jobs: Mutex<Vec<Job>>,
+    cancels: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+}
+
+/// What the Downloads page shows of one install.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Job {
+    pub id: u64,
+    /// The folder the game takes inside the destination.
+    pub name: String,
+    pub phase: String,
+    pub received: u64,
+    pub total: u64,
+    pub folder: String,
+    pub message: Option<String>,
+    /// The game added to the library, once there is one.
+    pub game: Option<String>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account {
+    pub linked: bool,
+    pub email: String,
+    pub plan: String,
+}
+
+/// One download in the player's TorBox account.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    /// "torrent", "usenet" or "link": which of TorBox's three lists it came from.
+    pub kind: String,
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+    pub received: u64,
+    pub speed: u64,
+    /// Seconds left, as TorBox reckons them; nothing while it can't say.
+    pub eta: Option<u64>,
+    pub state: String,
+    /// Finished on TorBox's side: the files can be downloaded and installed.
+    pub ready: bool,
+    pub files: Vec<FileEntry>,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub id: u64,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Torrent,
+    Usenet,
+    Web,
+}
+
+impl Kind {
+    fn parse(value: &str) -> Result<Kind, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "torrent" | "magnet" => Ok(Kind::Torrent),
+            "usenet" | "nzb" => Ok(Kind::Usenet),
+            "link" | "web" | "webdl" => Ok(Kind::Web),
+            _ => Err("Unknown download type".into()),
+        }
+    }
+
+    /// The name the page and the job records use.
+    fn of(self) -> &'static str {
+        match self {
+            Kind::Torrent => "torrent",
+            Kind::Usenet => "usenet",
+            Kind::Web => "link",
+        }
+    }
+
+    fn list(self) -> &'static str {
+        match self {
+            Kind::Torrent => "torrents/mylist",
+            Kind::Usenet => "usenet/mylist",
+            Kind::Web => "webdl/mylist",
+        }
+    }
+
+    fn create(self) -> &'static str {
+        match self {
+            Kind::Torrent => "torrents/createtorrent",
+            Kind::Usenet => "usenet/createusenetdownload",
+            Kind::Web => "webdl/createwebdownload",
+        }
+    }
+
+    fn control(self) -> &'static str {
+        match self {
+            Kind::Torrent => "torrents/controltorrent",
+            Kind::Usenet => "usenet/controlusenetdownload",
+            Kind::Web => "webdl/controlwebdownload",
+        }
+    }
+
+    fn request(self) -> &'static str {
+        match self {
+            Kind::Torrent => "torrents/requestdl",
+            Kind::Usenet => "usenet/requestdl",
+            Kind::Web => "webdl/requestdl",
+        }
+    }
+
+    /// The id TorBox wants the item under, in a query or a control body.
+    fn id_field(self) -> &'static str {
+        match self {
+            Kind::Torrent => "torrent_id",
+            Kind::Usenet => "usenet_id",
+            Kind::Web => "web_id",
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the account
+
+fn saved_key(app: &AppHandle) -> String {
+    let state = app.state::<AppState>();
+    state.user.lock().unwrap().accounts.torbox_key.trim().to_owned()
+}
+
+fn store_key(app: &AppHandle, key: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut user = state.user.lock().unwrap();
+    let before = user.accounts.torbox_key.clone();
+    user.accounts.torbox_key = key.to_owned();
+    if let Err(error) = state.save_user_checked(&user) {
+        user.accounts.torbox_key = before;
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn http() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .user_agent(concat!("Aster/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|_| UNREACHABLE.to_owned())
+}
+
+/// TorBox's envelope: `{ success, error, detail, data }`. Everything Aster reads is inside `data`.
+fn envelope(payload: &[u8], status: reqwest::StatusCode) -> Result<Value, String> {
+    if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+        return Err(BAD_KEY.into());
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        return Err(BUSY.into());
+    }
+    let value: Value = serde_json::from_slice(payload).map_err(|_| ANSWER.to_owned())?;
+    let failed = value.get("success").and_then(Value::as_bool) == Some(false);
+    if failed || !status.is_success() {
+        let code = value.get("error").and_then(Value::as_str).unwrap_or_default();
+        let detail = value.get("detail").and_then(Value::as_str).unwrap_or_default();
+        return Err(match code {
+            "BAD_TOKEN" | "AUTH_ERROR" | "UNAUTHORIZED" | "INVALID_TOKEN" => BAD_KEY.to_owned(),
+            "ACTIVE_LIMIT" => "TorBox has no free download slot right now. Try again when one frees up".to_owned(),
+            "DOWNLOAD_TOO_LARGE" => "This download is larger than your TorBox plan allows".to_owned(),
+            "DOWNLOAD_NOT_CACHED" => "TorBox hasn't cached this one".to_owned(),
+            "UNSUPPORTED_SITE" => "TorBox cannot download from this site".to_owned(),
+            "" if detail.is_empty() => ANSWER.to_owned(),
+            _ if detail.is_empty() => code.to_owned(),
+            _ => detail.to_owned(),
+        });
+    }
+    Ok(value.get("data").cloned().unwrap_or(Value::Null))
+}
+
+async fn call(request: reqwest::RequestBuilder) -> Result<Value, String> {
+    let response = request
+        .send()
+        .await
+        .map_err(|error| if error.is_connect() || error.is_timeout() { UNREACHABLE.to_owned() } else { INTERRUPTED.to_owned() })?;
+    let status = response.status();
+    let payload = response.bytes().await.map_err(|_| INTERRUPTED.to_owned())?;
+    if payload.len() > MAX_JSON {
+        return Err(ANSWER.into());
+    }
+    envelope(&payload, status)
+}
+
+/// A query string or a form body: TorBox reads the same fields either way (it documents multipart).
+fn form_body(pairs: &[(&str, String)]) -> String {
+    let mut url = reqwest::Url::parse("https://form.invalid/").expect("a valid base");
+    url.query_pairs_mut().extend_pairs(pairs.iter().map(|(key, value)| (*key, value.as_str())));
+    url.query().unwrap_or_default().to_owned()
+}
+
+fn post_form(http: &reqwest::Client, key: &str, path: &str, pairs: &[(&str, String)]) -> reqwest::RequestBuilder {
+    http.post(format!("{API}/{path}"))
+        .bearer_auth(key)
+        .header(reqwest::header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(form_body(pairs))
+}
+
+fn account_of(data: &Value) -> Account {
+    let email = text(data.get("email")).unwrap_or_default();
+    let plan = match data.get("plan") {
+        Some(Value::Number(number)) => match number.as_i64().unwrap_or(0) {
+            0 => "Free".to_owned(),
+            1 => "Essential".to_owned(),
+            2 => "Pro".to_owned(),
+            3 => "Standard".to_owned(),
+            _ => "TorBox".to_owned(),
+        },
+        Some(Value::String(name)) if !name.trim().is_empty() => name.clone(),
+        _ => "TorBox".to_owned(),
+    };
+    Account { linked: true, email, plan }
+}
+
+#[tauri::command]
+pub async fn torbox_account(app: AppHandle) -> Result<Account, String> {
+    let key = saved_key(&app);
+    if key.is_empty() {
+        return Ok(Account { linked: false, email: String::new(), plan: String::new() });
+    }
+    let data = call(http()?.get(format!("{API}/user/me")).bearer_auth(&key)).await?;
+    Ok(account_of(&data))
+}
+
+/// Saves the key once TorBox has accepted it, so a typo never replaces a working one.
+#[tauri::command]
+pub async fn torbox_connect(app: AppHandle, key: String) -> Result<Account, String> {
+    let key = key.trim().to_owned();
+    if key.len() < 8 || key.len() > 200 || key.chars().any(char::is_whitespace) {
+        return Err("Paste your TorBox API key from torbox.app/settings".into());
+    }
+    let data = call(http()?.get(format!("{API}/user/me")).bearer_auth(&key)).await?;
+    store_key(&app, &key)?;
+    Ok(account_of(&data))
+}
+
+#[tauri::command]
+pub async fn torbox_forget(app: AppHandle) -> Result<(), String> {
+    store_key(&app, "")
+}
+
+// ---------------------------------------------------------------- the queue
+
+fn text(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn number(value: Option<&Value>) -> u64 {
+    match value {
+        Some(Value::Number(number)) => number
+            .as_u64()
+            .or_else(|| number.as_f64().filter(|value| *value > 0.0).map(|value| value as u64))
+            .unwrap_or(0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().ok().filter(|value| *value > 0.0).map(|value| value as u64).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn flag(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::Number(number)) => number.as_u64() == Some(1),
+        Some(Value::String(text)) => text == "true" || text == "1",
+        _ => false,
+    }
+}
+
+fn fraction(value: Option<&Value>) -> f64 {
+    let raw = match value {
+        Some(Value::Number(number)) => number.as_f64().unwrap_or(0.0),
+        Some(Value::String(text)) => text.trim().parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    };
+    // TorBox counts in 0..1; a percentage from an older answer is still read as one.
+    (if raw > 1.0 { raw / 100.0 } else { raw }).clamp(0.0, 1.0)
+}
+
+fn entry_of(kind: Kind, item: &Value) -> Option<Entry> {
+    let id = number(item.get("id"));
+    if id == 0 {
+        return None;
+    }
+    let name = text(item.get("name"))
+        .filter(|name| !name.trim().is_empty())
+        .or_else(|| text(item.get("hash")))
+        .unwrap_or_else(|| "Download".to_owned());
+    let files: Vec<FileEntry> = item
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|file| Some(FileEntry { id: number(file.get("id")), name: text(file.get("name"))?, size: number(file.get("size")) }))
+                .collect()
+        })
+        .unwrap_or_default();
+    let size = match number(item.get("size")) {
+        0 => files.iter().map(|file| file.size).sum(),
+        size => size,
+    };
+    let state = text(item.get("download_state")).unwrap_or_default();
+    let ready = flag(item.get("download_finished"))
+        || flag(item.get("download_present"))
+        || matches!(state.as_str(), "cached" | "completed" | "uploading" | "seeding");
+    let received = if ready { size } else { (fraction(item.get("progress")) * size as f64) as u64 };
+    Some(Entry {
+        kind: kind.of().to_owned(),
+        id,
+        name,
+        size,
+        received,
+        speed: number(item.get("download_speed")),
+        eta: match number(item.get("eta")) {
+            0 => None,
+            seconds => Some(seconds),
+        },
+        state,
+        ready,
+        files,
+    })
+}
+
+async fn queue(http: &reqwest::Client, key: &str, kind: Kind) -> Result<Vec<Entry>, String> {
+    let query = [("bypass_cache", "true".to_owned()), ("limit", "60".to_owned())];
+    let data = call(http.get(format!("{API}/{}?{}", kind.list(), form_body(&query))).bearer_auth(key)).await?;
+    Ok(data.as_array().map(|items| items.iter().filter_map(|item| entry_of(kind, item)).collect()).unwrap_or_default())
+}
+
+#[tauri::command]
+pub async fn torbox_downloads(app: AppHandle) -> Result<Vec<Entry>, String> {
+    let key = saved_key(&app);
+    if key.is_empty() {
+        return Err(NO_KEY.into());
+    }
+    let http = http()?;
+    let mut entries = Vec::new();
+    // One list failing must not hide the other two: a plan without Usenet still shows torrents.
+    for kind in [Kind::Torrent, Kind::Usenet, Kind::Web] {
+        match queue(&http, &key, kind).await {
+            Ok(mut found) => entries.append(&mut found),
+            Err(error) if error == BAD_KEY => return Err(error),
+            Err(_) => {}
+        }
+    }
+    entries.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| b.id.cmp(&a.id)));
+    Ok(entries)
+}
+
+/// The link TorBox gives out for a finished download, good for three hours.
+async fn download_link(http: &reqwest::Client, key: &str, kind: Kind, id: u64, file_id: Option<u64>) -> Result<String, String> {
+    let mut query: Vec<(&str, String)> = vec![("token", key.to_owned()), (kind.id_field(), id.to_string())];
+    match file_id {
+        // One file of the download: TorBox hands out that file alone.
+        Some(file_id) => query.push(("file_id", file_id.to_string())),
+        // The whole thing: let TorBox zip it, so a folder of files arrives as one archive.
+        None => query.push(("zip_link", "true".to_owned())),
+    }
+    let path = format!("{API}/{}", kind.request());
+    let data = call(http.get(format!("{path}?{}", form_body(&query)))).await?;
+    match &data {
+        Value::String(url) if url.starts_with("http") => Ok(url.clone()),
+        Value::Object(map) => ["url", "link", "download_url"]
+            .iter()
+            .find_map(|name| map.get(*name).and_then(Value::as_str))
+            .filter(|url| url.starts_with("http"))
+            .map(str::to_owned)
+            .ok_or_else(|| ANSWER.to_owned()),
+        _ => Err(ANSWER.into()),
+    }
+}
+
+#[tauri::command]
+pub async fn torbox_add(app: AppHandle, kind: String, source: String, name: Option<String>) -> Result<(), String> {
+    let key = saved_key(&app);
+    if key.is_empty() {
+        return Err(NO_KEY.into());
+    }
+    let kind = Kind::parse(&kind)?;
+    let source = source.trim().to_owned();
+    if source.len() > 8192 {
+        return Err("That link is too long".into());
+    }
+    let mut form: Vec<(&str, String)> = match kind {
+        Kind::Torrent if source.starts_with("magnet:?") => vec![("magnet", source.clone())],
+        Kind::Torrent => return Err("Paste a magnet link (the kind that starts with magnet:)".into()),
+        Kind::Usenet if source.starts_with("http") => vec![("link", source.clone()), ("post_processing", "-1".to_owned())],
+        Kind::Usenet => return Err("Paste the link to the NZB file".into()),
+        Kind::Web if source.starts_with("http") => vec![("link", source.clone())],
+        Kind::Web => return Err("Paste the link to the file".into()),
+    };
+    if let Some(name) = name.map(|name| name.trim().to_owned()).filter(|name| !name.is_empty() && name.chars().count() <= 120) {
+        form.push(("name", name));
+    }
+    call(post_form(&http()?, &key, kind.create(), &form)).await?;
+    Ok(())
+}
+
+/// Removes a download from the TorBox account, files included.
+#[tauri::command]
+pub async fn torbox_remove(app: AppHandle, kind: String, id: u64) -> Result<(), String> {
+    let key = saved_key(&app);
+    if key.is_empty() {
+        return Err(NO_KEY.into());
+    }
+    let kind = Kind::parse(&kind)?;
+    let mut body = serde_json::Map::new();
+    body.insert(kind.id_field().to_owned(), Value::from(id));
+    if kind == Kind::Web {
+        // TorBox's web-download control names the item both ways in its own examples.
+        body.insert("webdl_id".to_owned(), Value::from(id));
+    }
+    body.insert("operation".to_owned(), Value::from("delete"));
+    call(http()?.post(format!("{API}/{}", kind.control())).bearer_auth(&key).json(&Value::Object(body))).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- the install job
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallRequest {
+    pub kind: String,
+    pub id: u64,
+    /// One file of the download; without it TorBox zips the whole download.
+    pub file_id: Option<u64>,
+    pub name: String,
+    /// Where the game's own folder goes.
+    pub folder: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ArchiveRequest {
+    pub archive: String,
+    pub name: Option<String>,
+    pub folder: String,
+}
+
+enum Source {
+    Torbox { kind: Kind, id: u64, file_id: Option<u64> },
+    Archive(PathBuf),
+}
+
+fn jobs_of(torbox: &Torbox) -> std::sync::MutexGuard<'_, Vec<Job>> {
+    torbox.jobs.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn keep(torbox: &Torbox, job: Job) {
+    let mut jobs = jobs_of(torbox);
+    jobs.push(job);
+    if jobs.len() > MAX_JOBS {
+        // The oldest ended job goes; one still running is never dropped.
+        if let Some(index) = jobs.iter().position(|job| is_over(&job.phase)) {
+            jobs.remove(index);
+        }
+    }
+}
+
+fn is_over(phase: &str) -> bool {
+    matches!(phase, PHASE_DONE | PHASE_FAILED | PHASE_CANCELLED)
+}
+
+fn change(app: &AppHandle, id: u64, phase: Option<&str>, received: Option<u64>, total: Option<u64>) {
+    let Some(torbox) = app.try_state::<Torbox>() else { return };
+    let copy = {
+        let mut jobs = jobs_of(&torbox);
+        let Some(job) = jobs.iter_mut().find(|job| job.id == id) else { return };
+        if let Some(phase) = phase {
+            job.phase = phase.to_owned();
+        }
+        if let Some(received) = received {
+            job.received = received;
+        }
+        if let Some(total) = total {
+            job.total = total;
+        }
+        job.clone()
+    };
+    let _ = app.emit(JOB_EVENT, copy);
+}
+
+fn finish(app: &AppHandle, id: u64, outcome: Result<String, String>) {
+    let Some(torbox) = app.try_state::<Torbox>() else { return };
+    let copy = {
+        let mut jobs = jobs_of(&torbox);
+        let Some(job) = jobs.iter_mut().find(|job| job.id == id) else { return };
+        match outcome {
+            Ok(game) => {
+                job.phase = PHASE_DONE.to_owned();
+                job.game = Some(game);
+                job.message = None;
+            }
+            Err(error) if error == CANCELLED => {
+                job.phase = PHASE_CANCELLED.to_owned();
+                job.message = None;
+            }
+            Err(error) => {
+                job.phase = PHASE_FAILED.to_owned();
+                job.message = Some(error);
+            }
+        }
+        job.clone()
+    };
+    let _ = app.emit(JOB_EVENT, copy);
+}
+
+#[tauri::command]
+pub fn torbox_jobs(state: State<'_, Torbox>) -> Vec<Job> {
+    jobs_of(&state).clone()
+}
+
+#[tauri::command]
+pub fn torbox_cancel(state: State<'_, Torbox>, id: u64) -> bool {
+    match state.cancels.lock().unwrap_or_else(|error| error.into_inner()).get(&id) {
+        Some(cancel) => {
+            cancel.store(true, Ordering::Release);
+            true
+        }
+        None => false,
+    }
+}
+
+fn start(app: AppHandle, name: String, folder: PathBuf, source: Source) -> Result<Job, String> {
+    let id = NEXT_JOB.fetch_add(1, Ordering::Relaxed) + 1;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let phase = match source {
+        Source::Archive(_) => PHASE_EXTRACT,
+        Source::Torbox { .. } => PHASE_DOWNLOAD,
+    };
+    let job = Job {
+        id,
+        name: name.clone(),
+        phase: phase.to_owned(),
+        received: 0,
+        total: 0,
+        folder: folder.display().to_string(),
+        message: None,
+        game: None,
+    };
+    {
+        let torbox = app.state::<Torbox>();
+        torbox.cancels.lock().unwrap_or_else(|error| error.into_inner()).insert(id, cancel.clone());
+        keep(&torbox, job.clone());
+    }
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let outcome = run(handle.clone(), id, name, folder, source, cancel).await;
+        finish(&handle, id, outcome);
+        if let Some(torbox) = handle.try_state::<Torbox>() {
+            torbox.cancels.lock().unwrap_or_else(|error| error.into_inner()).remove(&id);
+        }
+    });
+    Ok(job)
+}
+
+#[tauri::command]
+pub async fn torbox_install(app: AppHandle, request: InstallRequest) -> Result<Job, String> {
+    if saved_key(&app).is_empty() {
+        return Err(NO_KEY.into());
+    }
+    let kind = Kind::parse(&request.kind)?;
+    let folder = destination(&request.folder)?;
+    let name = folder_name(&request.name)?;
+    start(app, name, folder, Source::Torbox { kind, id: request.id, file_id: request.file_id })
+}
+
+/// Installs an archive the player already has: the same unpacking and the same library entry,
+/// without TorBox. A second look at a download that arrived by other means.
+#[tauri::command]
+pub async fn torbox_install_archive(app: AppHandle, request: ArchiveRequest) -> Result<Job, String> {
+    let archive = PathBuf::from(request.archive.trim());
+    if !archive.is_absolute() || !archive.is_file() {
+        return Err("Choose an archive file".into());
+    }
+    let folder = destination(&request.folder)?;
+    let suggested = archive.file_stem().map(|stem| stem.to_string_lossy().to_string()).unwrap_or_default();
+    let name = folder_name(request.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&suggested))?;
+    start(app, name, folder, Source::Archive(archive))
+}
+
+/// A folder that exists and can be written to: created if it isn't there yet.
+fn destination(folder: &str) -> Result<PathBuf, String> {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return Err("Choose where the game goes".into());
+    }
+    let path = PathBuf::from(folder);
+    if !path.is_absolute() {
+        return Err("Choose where the game goes".into());
+    }
+    fs::create_dir_all(&path).map_err(|_| "That folder cannot be written to".to_owned())?;
+    let probe = path.join(".aster-write-test");
+    match fs::File::create(&probe) {
+        Ok(_) => {
+            let _ = fs::remove_file(&probe);
+            Ok(path)
+        }
+        Err(_) => Err("That folder cannot be written to".into()),
+    }
+}
+
+/// The folder the game takes, from the download's own name: nothing Windows would refuse.
+fn folder_name(name: &str) -> Result<String, String> {
+    let mut clean = String::new();
+    for character in name.trim().chars() {
+        let refused = matches!(character, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || character.is_control();
+        clean.push(if refused { ' ' } else { character });
+    }
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = clean.trim().trim_end_matches('.').trim().to_owned();
+    if clean.is_empty() || clean.chars().count() > 120 {
+        return Err("That name cannot be used for a folder".into());
+    }
+    let stem = clean.split('.').next().unwrap_or(&clean).trim().to_ascii_uppercase();
+    let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|rest| rest.chars().count() == 1);
+    if matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN") || numbered {
+        return Err("That name cannot be used for a folder".into());
+    }
+    Ok(clean)
+}
+
+async fn run(app: AppHandle, id: u64, name: String, folder: PathBuf, source: Source, cancel: Arc<AtomicBool>) -> Result<String, String> {
+    let staging = crate::paths::get().cache().join("Downloads");
+    fs::create_dir_all(&staging).map_err(|_| "Aster cannot write to its own folder")?;
+    let (archive, temporary) = match source {
+        Source::Archive(path) => (path, false),
+        Source::Torbox { kind, id: item, file_id } => {
+            let key = saved_key(&app);
+            if key.is_empty() {
+                return Err(NO_KEY.into());
+            }
+            let http = http()?;
+            change(&app, id, Some(PHASE_DOWNLOAD), Some(0), Some(0));
+            let url = download_link(&http, &key, kind, item, file_id).await?;
+            let target = staging.join(format!("{id:04}-{}", file_name(&url, &name)));
+            let received = fetch(&app, id, &http, &url, &target, &cancel).await?;
+            change(&app, id, Some(PHASE_DOWNLOAD), Some(received), Some(received));
+            (target, true)
+        }
+    };
+
+    let outcome: Result<String, String> = async {
+        if cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        // The game is unpacked beside the others in the destination first: a failed extraction never
+        // leaves half a game where the library would point.
+        let final_folder = free_folder(&folder, &name);
+        let work = folder.join(format!(".aster-download-{id}"));
+        change(&app, id, Some(PHASE_EXTRACT), Some(0), Some(0));
+        let _ = fs::remove_dir_all(&work);
+        fs::create_dir_all(&work).map_err(|_| "That folder cannot be written to")?;
+        let unpacked = match archive_kind(&archive) {
+            Some(kind) => unpack(&archive, &work, kind, &cancel),
+            // Not an archive: a single program, or a file that needs no unpacking at all.
+            None => place(&archive, &work, &cancel),
+        };
+        if let Err(error) = unpacked {
+            let _ = fs::remove_dir_all(&work);
+            return Err(error);
+        }
+        // One folder inside the unpacked one is the game itself, as most archives come.
+        let root = single_folder(&work).unwrap_or_else(|| work.clone());
+        if fs::rename(&root, &final_folder).is_err() {
+            let _ = fs::remove_dir_all(&work);
+            return Err("The game could not be moved into that folder".to_owned());
+        }
+        if root != work {
+            let _ = fs::remove_dir_all(&work);
+        }
+        change(&app, id, Some(PHASE_IMPORT), Some(0), Some(0));
+        let (hunting, hint) = (final_folder.clone(), name.clone());
+        let program = tauri::async_runtime::spawn_blocking(move || find_program(&hunting, &hint))
+            .await
+            .map_err(|_| UNREADABLE.to_owned())?;
+        if cancel.load(Ordering::Acquire) {
+            let _ = fs::remove_dir_all(&final_folder);
+            return Err(CANCELLED.into());
+        }
+        let Some(program) = program else {
+            return Err(format!("{NO_PROGRAM} — the files are in {}", final_folder.display()));
+        };
+        match crate::add_custom_game_at(app.clone(), program.display().to_string(), Some(name.clone()), None).await {
+            Ok(_) => Ok(name.clone()),
+            // The same program, installed into the same folder again: the game is already there.
+            Err(error) if error.contains("already in your library") => Ok(name.clone()),
+            Err(error) => Err(error),
+        }
+    }
+    .await;
+
+    if temporary {
+        let _ = fs::remove_file(&archive);
+    }
+    outcome
+}
+
+/// A name that is free in the destination: "Game", then "Game (2)".
+fn free_folder(folder: &Path, name: &str) -> PathBuf {
+    let first = folder.join(name);
+    if !first.exists() {
+        return first;
+    }
+    for index in 2..1000 {
+        let next = folder.join(format!("{name} ({index})"));
+        if !next.exists() {
+            return next;
+        }
+    }
+    folder.join(format!("{name} ({})", crate::model::now()))
+}
+
+/// The archive's own name, as a file in the cache: what the link says it is.
+fn file_name(url: &str, fallback: &str) -> String {
+    let parsed = reqwest::Url::parse(url).ok();
+    let from_query = parsed
+        .as_ref()
+        .and_then(|url| url.query_pairs().find(|(key, _)| key == "filename").map(|(_, value)| value.to_string()))
+        .filter(|name| !name.trim().is_empty());
+    let from_path = parsed
+        .as_ref()
+        .and_then(|url| url.path_segments().and_then(|segments| segments.last()).map(str::to_owned))
+        .filter(|name| !name.trim().is_empty());
+    let candidate = from_query.or(from_path).unwrap_or_else(|| fallback.to_owned());
+    let candidate = candidate.rsplit(['/', '\\']).next().unwrap_or(&candidate);
+    let clean: String = candidate
+        .chars()
+        .map(|character| if character.is_control() || matches!(character, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') { '_' } else { character })
+        .take(180)
+        .collect();
+    let clean = clean.trim().trim_end_matches('.').to_owned();
+    if clean.is_empty() || clean.starts_with('.') {
+        format!("{fallback}.bin")
+    } else {
+        clean
+    }
+}
+
+async fn fetch(
+    app: &AppHandle,
+    id: u64,
+    http: &reqwest::Client,
+    url: &str,
+    target: &Path,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    use futures::StreamExt;
+    let response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|error| if error.is_connect() || error.is_timeout() { UNREACHABLE.to_owned() } else { INTERRUPTED.to_owned() })?;
+    if !response.status().is_success() {
+        return Err(format!("TorBox didn't open the file ({})", response.status().as_u16()));
+    }
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|_| "Aster cannot write to its own folder")?;
+    }
+    let total = response.content_length().unwrap_or(0);
+    let mut file = tokio::fs::File::create(target).await.map_err(|_| "Aster cannot write to its own folder")?;
+    let mut received = 0u64;
+    let mut announced = Instant::now();
+    change(app, id, Some(PHASE_DOWNLOAD), Some(0), Some(total));
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        if cancel.load(Ordering::Acquire) {
+            drop(file);
+            let _ = fs::remove_file(target);
+            return Err(CANCELLED.into());
+        }
+        let chunk = chunk.map_err(|_| INTERRUPTED.to_owned())?;
+        file.write_all(&chunk).await.map_err(|_| "Aster cannot write to its own folder")?;
+        received += chunk.len() as u64;
+        if announced.elapsed() >= Duration::from_millis(250) {
+            change(app, id, Some(PHASE_DOWNLOAD), Some(received), Some(total));
+            announced = Instant::now();
+        }
+    }
+    file.flush().await.map_err(|_| "Aster cannot write to its own folder")?;
+    if total > 0 && received != total {
+        return Err(INTERRUPTED.into());
+    }
+    Ok(received)
+}
+
+// ---------------------------------------------------------------- unpacking
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Archive {
+    Zip,
+    SevenZip,
+    Other,
+}
+
+/// What the file is, by its extension. `None`: not an archive, so what came down is placed as it is.
+fn archive_kind(path: &Path) -> Option<Archive> {
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    if name.ends_with(".zip") {
+        return Some(Archive::Zip);
+    }
+    if name.ends_with(".7z") {
+        return Some(Archive::SevenZip);
+    }
+    let archive = [".rar", ".r00", ".001", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".cab", ".iso"]
+        .iter()
+        .any(|extension| name.ends_with(extension));
+    // A split archive (.zip.001, .7z.001, part1.rar) is 7-Zip's to join.
+    let split = name.contains(".part") || name.ends_with(".zip.001") || name.ends_with(".7z.001");
+    (archive || split).then_some(Archive::Other)
+}
+
+/// Only plain names: no drive, no `..`, no stream or device. Aster writes these files itself.
+fn plain_relative(path: &Path) -> bool {
+    let mut parts = 0;
+    for part in path.components() {
+        let Component::Normal(name) = part else { return false };
+        let name = name.to_string_lossy();
+        if name.is_empty() || name.ends_with('.') || name.ends_with(' ') || name.chars().any(char::is_control) {
+            return false;
+        }
+        let stem = name.split('.').next().unwrap_or(&name).trim().to_ascii_uppercase();
+        let numbered = stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(|rest| rest.chars().count() == 1);
+        if matches!(stem.as_str(), "CON" | "NUL" | "AUX" | "PRN") || numbered {
+            return false;
+        }
+        parts += 1;
+    }
+    parts > 0
+}
+
+#[cfg(windows)]
+fn free_space(folder: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = folder.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0u64;
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut())
+    };
+    (ok != 0).then_some(free)
+}
+
+#[cfg(not(windows))]
+fn free_space(_: &Path) -> Option<u64> {
+    None
+}
+
+/// How many bytes the archive may still write into the destination, keeping a gigabyte for Windows.
+fn budget(destination: &Path, reserve: u64) -> Result<u64, String> {
+    let free = free_space(destination).unwrap_or(u64::MAX);
+    let keep = (1u64 << 30).min(free / 10);
+    free.checked_sub(keep).filter(|room| *room >= reserve).ok_or_else(|| NO_SPACE.to_owned())
+}
+
+fn unpack(archive: &Path, output: &Path, kind: Archive, stop: &AtomicBool) -> Result<(), String> {
+    match kind {
+        Archive::Zip => unpack_zip(archive, output, stop),
+        Archive::SevenZip => unpack_seven_zip(archive, output, stop),
+        Archive::Other => unpack_external(archive, output, stop),
+    }
+    .and_then(|()| plain_tree(output, 24))
+}
+
+fn unpack_zip(archive: &Path, output: &Path, stop: &AtomicBool) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|_| UNREADABLE.to_owned())?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|_| UNREADABLE.to_owned())?;
+    let mut left = budget(output, 0)?;
+    for index in 0..zip.len() {
+        if stop.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        let mut entry = zip.by_index(index).map_err(|_| UNREADABLE.to_owned())?;
+        let Some(relative) = entry.enclosed_name().filter(|path| plain_relative(path)) else { continue };
+        if entry.is_symlink() {
+            return Err(UNREADABLE.into());
+        }
+        let path = output.join(relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&path).map_err(|_| UNREADABLE.to_owned())?;
+            continue;
+        }
+        let size = entry.size();
+        left = left.checked_sub(size).ok_or_else(|| NO_SPACE.to_owned())?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|_| UNREADABLE.to_owned())?;
+        }
+        let mut out = fs::File::create(&path).map_err(|_| UNREADABLE.to_owned())?;
+        std::io::copy(&mut (&mut entry).take(size + 1), &mut out).map_err(|_| UNREADABLE.to_owned())?;
+        out.flush().map_err(|_| UNREADABLE.to_owned())?;
+    }
+    Ok(())
+}
+
+fn unpack_seven_zip(archive: &Path, output: &Path, stop: &AtomicBool) -> Result<(), String> {
+    let file = fs::File::open(archive).map_err(|_| UNREADABLE.to_owned())?;
+    let mut reader = sevenz_rust2::ArchiveReader::new_with_memory_limit(file, sevenz_rust2::Password::empty(), 1024 * 1024)
+        .map_err(|_| UNREADABLE.to_owned())?;
+    let total: u64 = reader.archive().files.iter().map(|entry| entry.size()).sum();
+    budget(output, 0)?.checked_sub(total).ok_or_else(|| NO_SPACE.to_owned())?;
+    reader
+        .for_each_entries(|entry, input| {
+            if stop.load(Ordering::Acquire) {
+                return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, CANCELLED));
+            }
+            let relative = Path::new(entry.name()).to_path_buf();
+            if !plain_relative(&relative) || entry.is_anti_item() {
+                return Ok(true);
+            }
+            let path = output.join(&relative);
+            if entry.is_directory() {
+                fs::create_dir_all(&path)?;
+                return Ok(true);
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out = fs::File::create(&path)?;
+            std::io::copy(input, &mut out)?;
+            Ok(true)
+        })
+        .map_err(|_| if stop.load(Ordering::Acquire) { CANCELLED.to_owned() } else { UNREADABLE.to_owned() })?;
+    Ok(())
+}
+
+#[cfg(windows)]
+mod external {
+    use std::{
+        os::windows::process::CommandExt,
+        path::{Path, PathBuf},
+        process::{Command, Stdio},
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+
+    use super::{budget, CANCELLED, NO_SPACE, NO_UNPACKER, UNREADABLE};
+
+    /// Windows' `tar` carries libarchive, which reads RAR, tar, gz and more. It refuses absolute
+    /// paths and `..` itself; nothing here runs in a window.
+    fn system(name: &str) -> Option<PathBuf> {
+        let root = std::env::var_os("SystemRoot").map(PathBuf::from)?;
+        let path = root.join("System32").join(name);
+        path.is_file().then_some(path)
+    }
+
+    /// 7-Zip: the copy Aster ships (resources/7-Zip, beside aster.exe), then one installed here.
+    fn seven_zip() -> Option<PathBuf> {
+        let bundled = std::env::current_exe().ok()?.parent()?.join("7-Zip").join("7z.exe");
+        if bundled.is_file() {
+            return Some(bundled);
+        }
+        use winreg::{
+            enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
+            RegKey,
+        };
+        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().find_map(|hive| {
+            let key = RegKey::predef(hive).open_subkey("SOFTWARE\\7-Zip").ok()?;
+            ["Path64", "Path"]
+                .into_iter()
+                .find_map(|name| key.get_value::<String, _>(name).ok())
+                .map(|folder| PathBuf::from(folder).join("7z.exe"))
+                .filter(|exe| exe.is_absolute() && exe.is_file())
+        })
+    }
+
+    fn winrar() -> Option<PathBuf> {
+        let root = std::env::var_os("ProgramFiles").map(PathBuf::from)?;
+        let unrar = root.join("WinRAR").join("UnRAR.exe");
+        unrar.is_file().then_some(unrar)
+    }
+
+    fn run(mut command: Command, archive: &Path, output: &Path, stop: &AtomicBool) -> Result<(), String> {
+        command
+            .arg(archive)
+            .current_dir(output)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        let mut child = command.spawn().map_err(|_| UNREADABLE.to_owned())?;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(_)) => return Err(UNREADABLE.to_owned()),
+                Ok(None) if !stop.load(Ordering::Acquire) => std::thread::sleep(Duration::from_millis(200)),
+                other => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(if other.is_ok() { CANCELLED.to_owned() } else { UNREADABLE.to_owned() });
+                }
+            }
+        }
+    }
+
+    /// The extractor that knows this format, run with the archive as its only source.
+    pub(super) fn unpack(archive: &Path, output: &Path, stop: &AtomicBool) -> Result<(), String> {
+        if let Some(seven) = seven_zip() {
+            let mut command = Command::new(seven);
+            command.arg("x").arg("-y").arg("-bso0").arg("-bsp0").arg(format!("-o{}", output.display())).arg("--");
+            return run(command, archive, output, stop);
+        }
+        if let Some(unrar) = winrar() {
+            let mut command = Command::new(unrar);
+            command.arg("x").arg("-y").arg("-o+");
+            return run(command, archive, output, stop);
+        }
+        let Some(tar) = system("tar.exe") else { return Err(NO_UNPACKER.to_owned()) };
+        let mut command = Command::new(tar);
+        command.arg("-x").arg("-f");
+        run(command, archive, output, stop)
+    }
+
+    /// Room for what the extractor will write, when only it can know.
+    pub(super) fn reserve(archive: &Path, output: &Path) -> Result<(), String> {
+        let size = std::fs::metadata(archive).map(|meta| meta.len()).unwrap_or(0);
+        budget(output, size.saturating_mul(2)).map(|_| ()).map_err(|_| NO_SPACE.to_owned())
+    }
+}
+
+#[cfg(not(windows))]
+mod external {
+    use std::{path::Path, sync::atomic::AtomicBool};
+
+    pub(super) fn unpack(_: &Path, _: &Path, _: &AtomicBool) -> Result<(), String> {
+        Err(super::NO_UNPACKER.to_owned())
+    }
+
+    pub(super) fn reserve(_: &Path, _: &Path) -> Result<(), String> {
+        Err(super::NO_UNPACKER.to_owned())
+    }
+}
+
+fn unpack_external(archive: &Path, output: &Path, stop: &AtomicBool) -> Result<(), String> {
+    external::reserve(archive, output)?;
+    external::unpack(archive, output, stop)
+}
+
+/// Not an archive: a program, or a file that needs no unpacking at all.
+fn place(source: &Path, output: &Path, stop: &AtomicBool) -> Result<(), String> {
+    let name = source.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
+    if !plain_relative(Path::new(&name)) {
+        return Err(UNREADABLE.into());
+    }
+    if stop.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
+    fs::copy(source, output.join(&name)).map(|_| ()).map_err(|_| UNREADABLE.to_owned())
+}
+
+/// Every extracted item is a plain file or folder Aster could have written itself.
+fn plain_tree(root: &Path, depth: u8) -> Result<(), String> {
+    if depth == 0 {
+        return Err(UNREADABLE.into());
+    }
+    for entry in fs::read_dir(root).map_err(|_| UNREADABLE.to_owned())? {
+        let path = entry.map_err(|_| UNREADABLE.to_owned())?.path();
+        let metadata = fs::symlink_metadata(&path).map_err(|_| UNREADABLE.to_owned())?;
+        if metadata.file_type().is_symlink() {
+            return Err(UNREADABLE.into());
+        }
+        if path.is_dir() {
+            plain_tree(&path, depth - 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// The single folder an archive usually holds, which is the game itself.
+fn single_folder(root: &Path) -> Option<PathBuf> {
+    let mut folders = Vec::new();
+    for entry in fs::read_dir(root).ok()? {
+        let path = entry.ok()?.path();
+        if !path.is_dir() {
+            return None;
+        }
+        folders.push(path);
+    }
+    match folders.len() {
+        1 => folders.pop(),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------- the program inside
+
+/// Names an installer or a helper goes by: never the game the player is about to open.
+const NOT_THE_GAME: [&str; 18] = [
+    "unins", "uninstall", "setup", "install", "redist", "vcredist", "dxsetup", "dxwebsetup", "directx",
+    "dotnet", "crash", "report", "eula", "readme", "unitycrashhandler", "prereq", "activate", "patcher",
+];
+
+fn tokens(name: &str) -> Vec<String> {
+    name.to_lowercase()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|token| token.len() > 2 && !matches!(*token, "the" | "and" | "for" | "game" | "win" | "x64" | "x86"))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn program_score(path: &Path, root: &Path, name: &str, size: u64) -> i64 {
+    let file = path.file_name().map(|file| file.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let stem = file.strip_suffix(".exe").unwrap_or(&file);
+    if NOT_THE_GAME.iter().any(|bad| stem.contains(bad)) {
+        return i64::MIN;
+    }
+    let depth = path.strip_prefix(root).map(|rest| rest.components().count()).unwrap_or(9) as i64;
+    let mut score = 100 - depth * 18;
+    if stem.contains("shipping") {
+        // Unreal ships the game as <Name>-Win64-Shipping.exe, deep inside Binaries.
+        score += 45;
+    }
+    if stem.contains("win64") || stem.contains("x64") || stem.ends_with("64") {
+        score += 8;
+    }
+    if stem.starts_with("game") {
+        score += 12;
+    }
+    let wanted = tokens(name);
+    if !wanted.is_empty() && wanted.iter().any(|token| stem.contains(token.as_str())) {
+        score += 55;
+    }
+    // A big program is more likely the game than a small helper beside it.
+    score += ((size / (4 << 20)).min(40)) as i64;
+    score
+}
+
+fn find_program(root: &Path, name: &str) -> Option<PathBuf> {
+    let mut best: Option<(i64, PathBuf)> = None;
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = 0;
+    while let Some(folder) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&folder) else { continue };
+        for entry in entries.flatten() {
+            seen += 1;
+            if seen > 20_000 {
+                return best.map(|(_, path)| path);
+            }
+            let path = entry.path();
+            let Ok(metadata) = fs::symlink_metadata(&path) else { continue };
+            if metadata.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !metadata.is_file() || !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("exe")) {
+                continue;
+            }
+            let score = program_score(&path, root, name, metadata.len());
+            if score == i64::MIN {
+                continue;
+            }
+            let better = match &best {
+                Some((best, _)) => score > *best,
+                None => true,
+            };
+            if better {
+                best = Some((score, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_folder_name_is_one_windows_accepts() {
+        assert_eq!(folder_name("Half-Life 2").unwrap(), "Half-Life 2");
+        assert_eq!(folder_name("Bad: Name?").unwrap(), "Bad Name");
+        assert_eq!(folder_name("  spaced  out  ").unwrap(), "spaced out");
+        assert!(folder_name("..").is_err());
+        assert!(folder_name("CON").is_err());
+        assert!(folder_name("   ").is_err());
+        assert!(folder_name(&"x".repeat(200)).is_err());
+    }
+
+    #[test]
+    fn archives_are_told_apart_by_their_extension() {
+        assert_eq!(archive_kind(Path::new("game.zip")), Some(Archive::Zip));
+        assert_eq!(archive_kind(Path::new("GAME.ZIP")), Some(Archive::Zip));
+        assert_eq!(archive_kind(Path::new("game.7z")), Some(Archive::SevenZip));
+        assert_eq!(archive_kind(Path::new("game.part1.rar")), Some(Archive::Other));
+        assert_eq!(archive_kind(Path::new("game.zip.001")), Some(Archive::Other));
+        assert_eq!(archive_kind(Path::new("game.exe")), None);
+        assert_eq!(archive_kind(Path::new("game")), None);
+    }
+
+    #[test]
+    fn the_game_itself_beats_the_helpers_beside_it() {
+        let root = Path::new("C:\\Games\\Half-Life 2");
+        let game = root.join("hl2.exe");
+        let helper = root.join("bin").join("vcredist_x64.exe");
+        let installer = root.join("setup.exe");
+        assert!(program_score(&game, root, "Half-Life 2", 12 << 20) > program_score(&helper, root, "Half-Life 2", 12 << 20));
+        assert_eq!(program_score(&installer, root, "Half-Life 2", 90 << 20), i64::MIN);
+        let unreal = root.join("Binaries").join("Win64").join("HalfLife2-Win64-Shipping.exe");
+        assert!(program_score(&unreal, root, "Half-Life 2", 90 << 20) > program_score(&game, root, "Half-Life 2", 2 << 20));
+    }
+
+    #[test]
+    fn a_download_only_writes_names_aster_would_write() {
+        for path in ["game/file.exe", "game/data/readme.txt"] {
+            assert!(plain_relative(Path::new(path)), "{path}");
+        }
+        for path in ["../game.exe", "/etc/passwd", "", "game/NUL", "game/trailing. "] {
+            assert!(!plain_relative(Path::new(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_file_keeps_the_name_the_link_gives_it() {
+        assert_eq!(file_name("https://cdn.torbox.app/abc123/Game.rar", "Fallback"), "Game.rar");
+        assert_eq!(file_name("https://cdn.torbox.app/x?token=1&filename=Space%20Game.zip", "Fallback"), "Space Game.zip");
+        assert_eq!(file_name("https://cdn.torbox.app/abc123", "Fallback"), "abc123");
+    }
+}

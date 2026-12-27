@@ -101,6 +101,7 @@ const SpotifyTab = lazy(() => import("./views/MediaTab").then((module) => ({ def
 const YouTubeMusicTab = lazy(() => import("./views/YouTubeMusicTab").then((module) => ({ default: module.YouTubeMusicTab })));
 const StreamingTab = lazy(() => import("./views/StreamingTab").then((module) => ({ default: module.StreamingTab })));
 const TonightTab = lazy(() => import("./views/Tonight").then((module) => ({ default: module.Tonight })));
+const DownloadsTab = lazy(() => import("./views/Downloads").then((module) => ({ default: module.Downloads })));
 const DiscordTab = lazy(() => import("./views/DiscordTab").then((module) => ({ default: module.DiscordTab })));
 const MusicStageHost = lazy(() => import("./components/MusicStageHost").then((module) => ({ default: module.MusicStageHost })));
 
@@ -125,9 +126,10 @@ const WARM_CODE: Partial<Record<string, () => Promise<unknown>>> = {
   spotify: () => import("./views/MediaTab"),
   youtubeMusic: () => import("./views/YouTubeMusicTab"),
   streaming: () => import("./views/StreamingTab"),
+  downloads: () => import("./views/Downloads"),
 };
 // News is read ahead on its own (preloadHeadlines); Discord connects when it mounts, so it waits to be opened.
-const WARM_VIEWS = new Set(["apps", "library", "steam", "gamepass", "xboxstore", "settings", "music", "spotify", "youtubeMusic", "streaming"]);
+const WARM_VIEWS = new Set(["apps", "library", "downloads", "steam", "gamepass", "xboxstore", "settings", "music", "spotify", "youtubeMusic", "streaming"]);
 const NOTHING_WARM: ReadonlySet<string> = new Set();
 const MOUNT_AHEAD: boolean = false;
 
@@ -1632,6 +1634,9 @@ export function App() {
       </OnDemandView>
       <OnDemandView keepAlive warm={warm.has("streaming")} selected={view === "streaming"} homeLoader="default" loaderActive={viewActive}>
         {(selected, setWaiting) => <StreamingTab active={viewActive && selected} setHomeWaiting={setWaiting} />}
+      </OnDemandView>
+      <OnDemandView keepAlive warm={warm.has("downloads")} selected={view === "downloads"}>
+        {(selected) => <DownloadsTab active={viewActive && selected} />}
       </OnDemandView>
       <OnDemandView keepAlive selected={view === "discord"}>{(selected) => <DiscordTab active={viewActive && selected} />}</OnDemandView>
       <AnimatePresence>{!setup && detailsId && <Page key="details-page" />}</AnimatePresence>

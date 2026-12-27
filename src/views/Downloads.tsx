@@ -1,0 +1,416 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { api } from "../api";
+import { patchAster } from "../aster";
+import { ActionConfirmation } from "../components/ActionConfirmation";
+import { AsterIcon } from "../components/AsterIcon";
+import { AsterLoader } from "../components/AsterLoader";
+import { useHints, type Hint } from "../components/Hints";
+import { KeyFlow } from "../components/KeyFlow";
+import { TextPrompt } from "../components/TextPrompt";
+import { errorText, t } from "../i18n";
+import { Layer, useInput } from "../input";
+import { openGameDetails, rescan, toast, useStore } from "../store";
+import {
+  entryProgress, folderName, jobProgress, jobRunning, kindOfSource, nameOfSource, QUEUE_REFRESH_MS,
+  sortEntries, torboxAccount, torboxAdd, torboxConnect, torboxDownloads, torboxForget, torboxInstall,
+  torboxInstallArchive, torboxJobs, torboxRemove, torboxCancel, watchTorboxJobs,
+  type InstallJob, type TorboxAccount, type TorboxEntry, type TorboxKind,
+} from "../torbox";
+import type { Listing, PickEntry } from "../types";
+import { size, speedText, timeLeft } from "../util";
+import "./downloads.css";
+
+const ARCHIVE = /\.(zip|7z|rar|r\d\d|\d{3}|tar|gz|tgz|bz2|xz|cab|iso)$/i;
+
+type Row =
+  | { key: string; kind: "account" }
+  | { key: string; kind: "destination" }
+  | { key: string; kind: "add" }
+  | { key: string; kind: "archive" }
+  | { key: string; kind: "refresh" }
+  | { key: string; kind: "entry"; entry: TorboxEntry }
+  | { key: string; kind: "job"; job: InstallJob };
+
+/** A bar that fills, or one that only moves when the step can't say how far along it is. */
+function Bar({ value }: { value: number | null }) {
+  return <div className={`downloads-bar${value === null ? " is-unknown" : ""}`} aria-hidden="true">
+    <span style={value === null ? undefined : { width: `${Math.round(value * 100)}%` }} />
+  </div>;
+}
+
+function entryDetail(entry: TorboxEntry) {
+  if (entry.ready) return size(entry.size);
+  const parts = [size(entry.size)];
+  if (entry.speed > 0) parts.push(speedText(entry.speed));
+  if (entry.eta) parts.push(timeLeft(entry.eta));
+  return parts.join(" · ");
+}
+
+function entryState(entry: TorboxEntry) {
+  if (entry.ready) return t("Ready to install");
+  if (entry.state === "stalled") return t("Stalled in TorBox");
+  if (entry.state === "paused") return t("Paused in TorBox");
+  return t("Downloading in TorBox");
+}
+
+function jobText(job: InstallJob) {
+  switch (job.phase) {
+    case "download": return t("Downloading from TorBox");
+    case "extract": return t("Unpacking the archive");
+    case "import": return t("Adding the game to your library");
+    case "done": return t("Added to your library");
+    case "failed": return job.message ?? t("The install failed");
+    case "cancelled": return t("The install was cancelled");
+  }
+}
+
+/** Folders to choose where a game goes, or the archive to unpack, from the same browser. */
+function Picker({ mode, start, onFolder, onArchive, onClose }: {
+  mode: "folder" | "archive";
+  start: string | null;
+  onFolder: (folder: string) => void;
+  onArchive: (archive: string) => void;
+  onClose: () => void;
+}) {
+  const [path, setPath] = useState<string | null>(start);
+  const [listing, setListing] = useState<Listing | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [index, setIndex] = useState(0);
+  const rows = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let live = true;
+    api.listDir(path, false, false, mode === "archive")
+      .then((next) => { if (live) { setListing(next); setFailed(null); } })
+      .catch((error) => { if (live) { setListing(null); setFailed(errorText(error)); } });
+    return () => { live = false; };
+  }, [path, mode]);
+
+  const folders: PickEntry[] = (listing?.entries ?? []).filter((entry) => entry.kind === "dir" || entry.kind === "drive" || entry.kind === "place");
+  const archives: PickEntry[] = mode === "archive"
+    ? (listing?.entries ?? []).filter((entry) => entry.kind === "file" && ARCHIVE.test(entry.name))
+    : [];
+  const actions: { key: string; label: string; run: () => void; icon: string }[] = [];
+  if (listing?.parent) actions.push({ key: "up", label: t("Up"), run: () => setPath(listing.parent), icon: "up" });
+  if (mode === "folder" && listing?.path) {
+    actions.push({ key: "here", label: t("Choose this folder"), run: () => onFolder(listing.path!), icon: "check" });
+  }
+  const total = actions.length + folders.length + archives.length;
+  const at = Math.min(index, Math.max(0, total - 1));
+  useEffect(() => { rows.current?.querySelector(".is-focused")?.scrollIntoView({ block: "nearest" }); }, [at, listing]);
+
+  const activate = (position: number) => {
+    if (position < actions.length) return actions[position].run();
+    const folder = folders[position - actions.length];
+    if (folder) { setIndex(0); return setPath(folder.path); }
+    const archive = archives[position - actions.length - folders.length];
+    if (archive) onArchive(archive.path);
+  };
+
+  useInput((action) => {
+    if (action === "b") return onClose();
+    if (action === "up") return at > 0 ? setIndex(at - 1) : "edge";
+    if (action === "down") return at < total - 1 ? setIndex(at + 1) : "edge";
+    if (action === "a" && total > 0) return activate(at);
+    return "silent";
+  }, Layer.modal);
+  useHints([["a", mode === "archive" ? t("Choose the archive") : t("Select")], ["b", t("Cancel")]], Layer.modal);
+
+  return <div className="downloads-backdrop">
+    <div className="downloads-picker" role="dialog" aria-label={mode === "archive" ? t("Choose the archive") : t("Choose where the game goes")}>
+      <header>
+        <h2>{mode === "archive" ? t("Choose the archive") : t("Choose where the game goes")}</h2>
+        <p className="downloads-path">{listing?.path ?? t("This PC")}</p>
+      </header>
+      {failed && <p className="downloads-error">{failed}</p>}
+      <div className="downloads-rows" ref={rows}>
+        {!listing && !failed && <div className="downloads-waiting"><AsterLoader /></div>}
+        {actions.map((entry, position) => <button key={entry.key} type="button"
+          className={`downloads-row${position === at ? " is-focused" : ""}`}
+          onClick={() => { setIndex(position); entry.run(); }}>
+          <AsterIcon name={entry.icon} />
+          <span className="downloads-row-title">{entry.label}</span>
+        </button>)}
+        {folders.map((entry, offset) => {
+          const position = actions.length + offset;
+          return <button key={entry.path} type="button" className={`downloads-row${position === at ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); setPath(entry.path); }}>
+            <AsterIcon name="folder" />
+            <span className="downloads-row-title">{entry.name}</span>
+          </button>;
+        })}
+        {archives.map((entry, offset) => {
+          const position = actions.length + folders.length + offset;
+          return <button key={entry.path} type="button" className={`downloads-row${position === at ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); onArchive(entry.path); }}>
+            <AsterIcon name="archive" />
+            <span className="downloads-row-title">{entry.name}</span>
+            {entry.size ? <span className="downloads-row-detail">{size(entry.size)}</span> : null}
+          </button>;
+        })}
+        {listing && total === 0 && <p className="downloads-empty">{mode === "archive" ? t("No archive in this folder") : t("No folder here")}</p>}
+      </div>
+    </div>
+  </div>;
+}
+
+/**
+ * Downloads: what TorBox holds for this player, and the install that turns one of them into a game
+ * in the library — unpacked into the folder they choose, with the program found inside it.
+ */
+export function Downloads({ active }: { active: boolean }) {
+  const savedFolder = useStore((state) => state.settings?.aster?.installFolder ?? "");
+  const [destination, setDestination] = useState(savedFolder);
+  const [account, setAccount] = useState<TorboxAccount | null>(null);
+  const [entries, setEntries] = useState<TorboxEntry[] | null>(null);
+  const [jobs, setJobs] = useState<InstallJob[]>([]);
+  const [index, setIndex] = useState(0);
+  const [queueError, setQueueError] = useState<string | null>(null);
+  const [connecting, setConnecting] = useState(false);
+  const [typing, setTyping] = useState(false);
+  const [picker, setPicker] = useState<{ mode: "folder" | "archive"; pending?: TorboxEntry } | null>(null);
+  const [confirming, setConfirming] = useState<{ kind: "remove"; entry: TorboxEntry } | { kind: "forget" } | null>(null);
+  const list = useRef<HTMLDivElement>(null);
+
+  useEffect(() => { setDestination(savedFolder); }, [savedFolder]);
+
+  // The account, once, and the installs that were already running.
+  useEffect(() => {
+    let live = true;
+    torboxAccount().then((found) => { if (live) setAccount(found); }).catch(() => { if (live) setAccount({ linked: false, email: "", plan: "" }); });
+    torboxJobs().then((found) => { if (live) setJobs(found); }).catch(() => {});
+    return () => { live = false; };
+  }, []);
+
+  const linked = account?.linked === true;
+
+  // The queue, read again while the page is open: TorBox does the downloading, not Aster.
+  useEffect(() => {
+    if (!active || !linked) return;
+    let live = true;
+    let timer = 0;
+    const read = () => {
+      torboxDownloads()
+        .then((found) => { if (live) { setEntries(sortEntries(found)); setQueueError(null); } })
+        .catch((error) => { if (live) { setEntries((previous) => previous ?? []); setQueueError(errorText(error)); } })
+        .finally(() => { if (live) timer = window.setTimeout(read, QUEUE_REFRESH_MS); });
+    };
+    void read();
+    return () => { live = false; window.clearTimeout(timer); };
+  }, [active, linked]);
+
+  // Every install, as it moves: the library is read again when a game arrives.
+  useEffect(() => watchTorboxJobs((job) => {
+    setJobs((previous) => {
+      const found = previous.some((entry) => entry.id === job.id);
+      return found ? previous.map((entry) => (entry.id === job.id ? job : entry)) : [...previous, job];
+    });
+  }), []);
+
+  useEffect(() => {
+    const done = jobs.filter((job) => job.phase === "done" && job.game);
+    if (!done.length) return;
+    const newest = done[done.length - 1];
+    if (newest.game && !useStore.getState().games.some((game) => game.name === newest.game)) {
+      toast(t("{name} is in your library", { name: newest.game }), "good");
+      void rescan(true);
+    }
+  }, [jobs]);
+
+  const rows: Row[] = useMemo(() => {
+    const list: Row[] = [{ key: "account", kind: "account" }];
+    if (account?.linked) {
+      list.push({ key: "destination", kind: "destination" }, { key: "add", kind: "add" }, { key: "archive", kind: "archive" }, { key: "refresh", kind: "refresh" });
+      for (const entry of entries ?? []) list.push({ key: `entry:${entry.kind}:${entry.id}`, kind: "entry", entry });
+      for (const job of jobs) list.push({ key: `job:${job.id}`, kind: "job", job });
+    }
+    return list;
+  }, [account?.linked, entries, jobs]);
+
+  const at = Math.min(index, Math.max(0, rows.length - 1));
+  useEffect(() => { list.current?.querySelector(".is-focused")?.scrollIntoView({ block: "nearest" }); }, [at, rows.length]);
+
+  const remember = (folder: string) => {
+    setDestination(folder);
+    void patchAster({ installFolder: folder }).catch((error) => toast(errorText(error), "warn"));
+  };
+
+  const install = (entry: TorboxEntry, folder: string) => {
+    const name = folderName(entry.name) || t("Game");
+    torboxInstall({ kind: entry.kind as TorboxKind, id: entry.id, name, folder })
+      .then((job) => setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]))
+      .catch((error) => toast(errorText(error), "warn"));
+  };
+
+  const refresh = () => {
+    torboxDownloads()
+      .then((found) => { setEntries(sortEntries(found)); setQueueError(null); })
+      .catch((error) => { setQueueError(errorText(error)); toast(errorText(error), "warn"); });
+  };
+
+  const activate = (row: Row) => {
+    if (row.kind === "account") {
+      if (account?.linked) setConfirming({ kind: "forget" });
+      else setConnecting(true);
+      return;
+    }
+    if (row.kind === "destination") return setPicker({ mode: "folder" });
+    if (row.kind === "add") return setTyping(true);
+    if (row.kind === "archive") return setPicker({ mode: "archive" });
+    if (row.kind === "refresh") return refresh();
+    if (row.kind === "entry") {
+      if (!row.entry.ready) return toast(t("TorBox is still getting this one"), "info");
+      if (!destination) return setPicker({ mode: "folder", pending: row.entry });
+      return install(row.entry, destination);
+    }
+    if (row.kind === "job") {
+      if (jobRunning(row.job)) {
+        void torboxCancel(row.job.id).then((stopped) => { if (!stopped) toast(t("This install has already finished"), "info"); });
+        return;
+      }
+      // A finished install opens the game it added, as a row of the library would.
+      const added = row.job.game ? useStore.getState().games.find((game) => game.name === row.job.game) : undefined;
+      if (added) openGameDetails(added);
+    }
+  };
+
+  const busy = connecting || typing || !!picker || !!confirming;
+  useInput((action) => {
+    if (action === "up") return at > 0 ? setIndex(at - 1) : "edge";
+    if (action === "down") return at < rows.length - 1 ? setIndex(at + 1) : "edge";
+    if (action === "a" && rows[at]) return activate(rows[at]);
+    if (action === "x" && rows[at]?.kind === "entry") return setConfirming({ kind: "remove", entry: (rows[at] as { entry: TorboxEntry }).entry });
+    if (action === "x" && rows[at]?.kind === "job") return activate(rows[at]!);
+    if (action === "y") return refresh();
+    return false;
+  }, Layer.view, active && !busy);
+  const hints: Hint[] = [["a", t("Select")]];
+  if (rows[at]?.kind === "entry") hints.push(["x", t("Remove")]);
+  if (linked) hints.push(["y", t("Refresh")]);
+  useHints(hints, Layer.view, active && !busy);
+
+  const submitSource = (value: string | null) => {
+    setTyping(false);
+    const source = (value ?? "").trim();
+    if (!source) return;
+    const kind = kindOfSource(source);
+    if (!kind) return toast(t("Paste a magnet link, an NZB link or a link to a file"), "warn");
+    const name = nameOfSource(source);
+    torboxAdd(kind, source, name || undefined)
+      .then(() => { toast(t("Added to TorBox"), "good"); refresh(); })
+      .catch((error) => toast(errorText(error), "warn"));
+  };
+
+  return <main className="aster-tab-page downloads" aria-label={t("Downloads")}>
+    <header className="downloads-head">
+      <h1>{t("Downloads")}</h1>
+      <p>{t("Aster unpacks what TorBox holds into the folder you choose, then adds the game to your library.")}</p>
+    </header>
+    {queueError && <p className="downloads-error">{queueError}</p>}
+    <div className="downloads-rows" ref={list}>
+      {rows.map((row, position) => {
+        const focused = position === at;
+        if (row.kind === "account") {
+          return <button key={row.key} type="button" className={`downloads-row downloads-account${focused ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); activate(row); }}>
+            <AsterIcon name="cloud" />
+            <span className="downloads-row-title">{account?.linked ? t("TorBox is connected") : t("TorBox")}</span>
+            <span className="downloads-row-detail">{account?.linked ? [account.email, account.plan].filter(Boolean).join(" · ") : t("Connect TorBox")}</span>
+          </button>;
+        }
+        if (row.kind === "destination") {
+          return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); activate(row); }}>
+            <AsterIcon name="folder" />
+            <span className="downloads-row-title">{t("Where games go")}</span>
+            <span className="downloads-row-detail">{destination || t("Choose folder")}</span>
+          </button>;
+        }
+        if (row.kind === "add" || row.kind === "archive" || row.kind === "refresh") {
+          const label = row.kind === "add" ? t("Add a download") : row.kind === "archive" ? t("Install an archive from this PC") : t("Refresh");
+          return <button key={row.key} type="button" className={`downloads-row${focused ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); activate(row); }}>
+            <AsterIcon name={row.kind === "add" ? "addGame" : row.kind === "archive" ? "archive" : "libraryRefresh"} />
+            <span className="downloads-row-title">{label}</span>
+          </button>;
+        }
+        if (row.kind === "entry") {
+          const entry = row.entry;
+          return <button key={row.key} type="button" className={`downloads-row downloads-download${focused ? " is-focused" : ""}`}
+            onClick={() => { setIndex(position); activate(row); }}>
+            <AsterIcon name={entry.kind === "torrent" ? "download" : entry.kind === "usenet" ? "archive" : "link"} />
+            <span className="downloads-row-title">{entry.name}</span>
+            <span className="downloads-row-detail">{entryState(entry)} · {entryDetail(entry)}</span>
+            <Bar value={entryProgress(entry)} />
+          </button>;
+        }
+        const job = row.job;
+        return <button key={row.key} type="button" className={`downloads-row downloads-job is-${job.phase}${focused ? " is-focused" : ""}`}
+          onClick={() => { setIndex(position); activate(row); }}>
+          <AsterIcon name={job.phase === "done" ? "check" : job.phase === "failed" ? "warning" : job.phase === "cancelled" ? "trash" : "restore"} />
+          <span className="downloads-row-title">{job.name}</span>
+          <span className="downloads-row-detail">{jobText(job)}</span>
+          {jobRunning(job) && <Bar value={jobProgress(job)} />}
+        </button>;
+      })}
+      {account?.linked && entries && !entries.length && !jobs.length && <p className="downloads-empty">
+        {t("Nothing is waiting in TorBox. Add a download to start.")}
+      </p>}
+      {!account?.linked && <p className="downloads-empty">
+        {t("Connect TorBox with the API key from torbox.app/settings to see your downloads here.")}
+      </p>}
+    </div>
+
+    {connecting && <KeyFlow service="TorBox" title={t("Connect TorBox")}
+      intro={t("TorBox keeps the downloads; Aster unpacks them and adds the games to your library.")}
+      howTo={[t("Open torbox.app/settings in the browser."), t("Copy your API key."), t("Come back here and paste it.")]}
+      url="https://torbox.app/settings" site="torbox.app" connected={false}
+      successMessage={t("TorBox is connected")}
+      onSubmit={async (key) => { const found = await torboxConnect(key); setAccount(found); refresh(); }}
+      onClose={() => setConnecting(false)} />}
+
+    {typing && <TextPrompt title={t("Add a download")} hint={t("Paste a magnet link, an NZB link or a link to a file")}
+      initial="" maxLength={8192} onDone={submitSource} />}
+
+    {picker && <Picker mode={picker.mode} start={picker.mode === "folder" ? destination || null : null}
+      onClose={() => setPicker(null)}
+      onFolder={(folder) => {
+        remember(folder);
+        const pending = picker.pending;
+        setPicker(null);
+        if (pending) install(pending, folder);
+      }}
+      onArchive={(archive) => {
+        const name = folderName(archive.split(/[\\/]/).pop()?.replace(/\.[^.]+$/, "") ?? "") || t("Game");
+        const folder = destination;
+        setPicker(null);
+        if (!folder) { toast(t("Choose where the game goes first"), "warn"); return setPicker({ mode: "folder" }); }
+        torboxInstallArchive(archive, name, folder)
+          .then((job) => setJobs((previous) => [...previous.filter((other) => other.id !== job.id), job]))
+          .catch((error) => toast(errorText(error), "warn"));
+      }} />}
+
+    {confirming?.kind === "forget" && <ActionConfirmation title={t("Disconnect TorBox?")}
+      description={t("Aster forgets the key. Downloads already in your account stay there.")}
+      confirmLabel={t("Disconnect")} icon="trash" danger showCancel priority={Layer.modal + 1}
+      close={() => setConfirming(null)}
+      confirm={() => {
+        setConfirming(null);
+        torboxForget()
+          .then(() => { setAccount({ linked: false, email: "", plan: "" }); setEntries(null); toast(t("TorBox is disconnected")); })
+          .catch((error) => toast(errorText(error), "warn"));
+      }} />}
+
+    {confirming?.kind === "remove" && <ActionConfirmation title={t("Remove {name} from TorBox?", { name: confirming.entry.name })}
+      description={t("The download and its files are deleted from your TorBox account.")}
+      confirmLabel={t("Remove")} icon="trash" danger showCancel priority={Layer.modal + 1}
+      close={() => setConfirming(null)}
+      confirm={() => {
+        const entry = confirming.entry;
+        setConfirming(null);
+        torboxRemove(entry.kind as TorboxKind, entry.id)
+          .then(() => { setEntries((previous) => (previous ?? []).filter((other) => other.id !== entry.id)); toast(t("Removed from TorBox")); })
+          .catch((error) => toast(errorText(error), "warn"));
+      }} />}
+  </main>;
+}

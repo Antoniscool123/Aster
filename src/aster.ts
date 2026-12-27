@@ -15,6 +15,8 @@ export const BUILTIN_TABS: { id: BuiltinTab; label: string; icon: string; option
   // Shown once a console game is in the library: every game, the favourites and one collection per console.
   { id: "emulation", label: "Emulation", icon: "arcade" },
   { id: "apps", label: "Apps", icon: "apps" },
+  // TorBox: the player's own downloads, unpacked into a folder and added to the library.
+  { id: "downloads", label: "Downloads", icon: "download" },
   { id: "discord", label: "Discord", icon: "discord" },
   { id: "xboxstore", label: "Xbox Store", icon: "xbox" },
   { id: "gamepass", label: "XBOX Game Pass", icon: "gamepass" },
@@ -84,6 +86,11 @@ export function tabOptions(settings: Settings | null, accounts: AccountsStatus |
   if (order.has("apps") && !order.has("discord")) {
     const [discord] = tabs.splice(tabs.findIndex((tab) => tab.id === "discord"), 1);
     tabs.splice(tabs.findIndex((tab) => tab.id === "apps") + 1, 0, discord);
+  }
+  // A saved order from before the Downloads tab existed: it goes right after the Apps.
+  if (order.has("apps") && !order.has("downloads")) {
+    const [downloads] = tabs.splice(tabs.findIndex((tab) => tab.id === "downloads"), 1);
+    tabs.splice(tabs.findIndex((tab) => tab.id === "apps") + 1, 0, downloads);
   }
   // A saved order from before the Tonight tab existed: it goes right after the Home.
   if (order.has("home") && !order.has("tonight")) {

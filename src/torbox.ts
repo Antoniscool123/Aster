@@ -1,0 +1,137 @@
+import { isTauri } from "./api";
+import { invoke } from "./asterApi";
+import {
+  kindOfSource, nameOfSource,
+  type InstallJob, type InstallRequest, type TorboxAccount, type TorboxEntry, type TorboxKind,
+} from "./downloads";
+
+export * from "./downloads";
+
+/**
+ * Downloads through TorBox, and what Aster does with them: unpack the archive into a folder the
+ * player chose and add the program inside it to the library (torbox.rs). The links are the
+ * player's own; nothing is searched for here.
+ */
+
+export const torboxAccount = () =>
+  isTauri ? invoke<TorboxAccount>("torbox_account") : Promise.resolve(mockAccount());
+
+export const torboxConnect = (key: string) =>
+  isTauri ? invoke<TorboxAccount>("torbox_connect", { key }) : mockConnect(key);
+
+export const torboxForget = () => (isTauri ? invoke<void>("torbox_forget") : mockForget());
+
+export const torboxDownloads = () => (isTauri ? invoke<TorboxEntry[]>("torbox_downloads") : Promise.resolve(mockEntries()));
+
+export const torboxAdd = (kind: TorboxKind, source: string, name?: string) =>
+  isTauri ? invoke<void>("torbox_add", { kind, source, name: name ?? null }) : mockAdd(source);
+
+export const torboxRemove = (kind: TorboxKind, id: number) =>
+  isTauri ? invoke<void>("torbox_remove", { kind, id }) : mockRemove(id);
+
+export const torboxInstall = (request: InstallRequest) => (isTauri ? invoke<InstallJob>("torbox_install", { request }) : mockStart(request.name, request.folder));
+
+export const torboxInstallArchive = (archive: string, name: string, folder: string) =>
+  isTauri ? invoke<InstallJob>("torbox_install_archive", { request: { archive, name, folder } }) : mockStart(name || "Game", folder);
+
+export const torboxJobs = () => (isTauri ? invoke<InstallJob[]>("torbox_jobs") : Promise.resolve(mockJobs));
+
+export const torboxCancel = (id: number) => (isTauri ? invoke<boolean>("torbox_cancel", { id }) : Promise.resolve(false));
+
+/** Every change of every install, for as long as the page is open. */
+export function watchTorboxJobs(listener: (job: InstallJob) => void): () => void {
+  if (!isTauri) {
+    mockListeners.add(listener);
+    return () => mockListeners.delete(listener);
+  }
+  let stop: (() => void) | undefined;
+  let cancelled = false;
+  void import("@tauri-apps/api/event").then(async ({ listen }) => {
+    const unlisten = await listen<InstallJob>("aster:torbox-job", (event) => listener(event.payload));
+    if (cancelled) unlisten();
+    else stop = unlisten;
+  });
+  return () => {
+    cancelled = true;
+    stop?.();
+  };
+}
+
+// ---- In the browser, where there is no backend: enough to see and shape the page.
+
+const mockListeners = new Set<(job: InstallJob) => void>();
+let mockJobs: InstallJob[] = [];
+let mockLinked = false;
+let mockNext = 1;
+let mockEntriesLoaded = false;
+
+function mockAccount(): TorboxAccount {
+  return { linked: mockLinked, email: mockLinked ? "you@example.com" : "", plan: mockLinked ? "Essential" : "" };
+}
+
+function mockConnect(key: string): Promise<TorboxAccount> {
+  if (key.trim().length < 8) return Promise.reject("Paste your TorBox API key from torbox.app/settings");
+  mockLinked = true;
+  return Promise.resolve(mockAccount());
+}
+
+function mockForget() {
+  mockLinked = false;
+  mockEntriesLoaded = false;
+  return Promise.resolve();
+}
+
+const SAMPLE: [TorboxKind, number, string, number, boolean][] = [
+  ["torrent", 4021, "Nightshift Delivery (2024) repack", 41_869_737_984, false],
+  ["link", 4022, "Little Ferry — demo.zip", 734_003_200, true],
+];
+
+function mockEntries(): TorboxEntry[] {
+  if (!mockLinked) return [];
+  mockEntriesLoaded = true;
+  return SAMPLE.map(([kind, id, name, size, ready]) => ({
+    kind, id, name, size, received: ready ? size : Math.round(size * 0.38), speed: ready ? 0 : 11 * 1024 ** 2,
+    eta: ready ? null : 1_280, state: ready ? "completed" : "downloading", ready, files: [],
+  }));
+}
+
+function mockAdd(source: string) {
+  const kind = kindOfSource(source);
+  if (!kind) return Promise.reject("Paste a magnet link, an NZB link or a link to a file");
+  if (!mockEntriesLoaded) return Promise.resolve();
+  SAMPLE.unshift([kind, 4030 + SAMPLE.length, nameOfSource(source) || "New download", 1_500_000_000, false]);
+  return Promise.resolve();
+}
+
+function mockRemove(id: number) {
+  const index = SAMPLE.findIndex(([, entryId]) => entryId === id);
+  if (index >= 0) SAMPLE.splice(index, 1);
+  return Promise.resolve();
+}
+
+/** The same steps the backend takes, at a speed that shows them. */
+function mockStart(name: string, folder: string): Promise<InstallJob> {
+  const job: InstallJob = { id: mockNext++, name, phase: "download", received: 0, total: 900 * 1024 ** 2, folder, message: null, game: null };
+  mockJobs = [...mockJobs, job];
+  let received = 0;
+  const timer = window.setInterval(() => {
+    if (job.phase === "download") {
+      received = Math.min(job.total, received + 90 * 1024 ** 2);
+      job.received = received;
+      if (received >= job.total) {
+        job.phase = "extract";
+        job.received = 0;
+        job.total = 0;
+      }
+    } else if (job.phase === "extract") {
+      job.phase = "import";
+    } else if (job.phase === "import") {
+      job.phase = "done";
+      job.game = name;
+      job.message = null;
+      window.clearInterval(timer);
+    }
+    for (const listener of mockListeners) listener({ ...job });
+  }, 700);
+  return Promise.resolve(job);
+}
